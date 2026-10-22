@@ -1,0 +1,211 @@
+{
+  "version": 1,
+  "author": "Nhom 13 - Vo Minh Canh & Ho Thi Thanh Nha",
+  "editor": "wokwi",
+  "parts": [
+    {
+      "type": "wokwi-esp32-devkit-v1",
+      "id": "esp",
+      "top": 60,
+      "left": 20,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-ssd1306",
+      "id": "oled",
+      "top": -150,
+      "left": 0,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-hc-sr04",
+      "id": "front_sensor",
+      "top": -240,
+      "left": -340,
+      "attrs": { "distance": "35", "label": "HC-SR04 Mở nắp" }
+    },
+    {
+      "type": "wokwi-potentiometer",
+      "id": "mq135",
+      "top": -80,
+      "left": -340,
+      "attrs": { "label": "MQ-135 Gas/Mùi" }
+    },
+    {
+      "type": "wokwi-potentiometer",
+      "id": "flame_sensor",
+      "top": 70,
+      "left": -340,
+      "attrs": { "label": "KY-026 Cảm biến lửa", "value": "0" }
+    },
+    {
+      "type": "wokwi-potentiometer",
+      "id": "loadcell",
+      "top": 210,
+      "left": -340,
+      "attrs": { "label": "LoadCell HX711 (Kg)", "value": "0" }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btn_reset",
+      "top": 350,
+      "left": -280,
+      "attrs": { "color": "red", "label": "Reset / PCCC" }
+    },
+    {
+      "type": "wokwi-hc-sr04",
+      "id": "lid_sensor",
+      "top": -240,
+      "left": 280,
+      "attrs": { "distance": "28", "label": "HC-SR04 Mức rác" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led_green",
+      "top": -60,
+      "left": 360,
+      "attrs": { "color": "green", "label": "NORMAL" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r_green",
+      "top": -50,
+      "left": 420,
+      "attrs": { "value": "220" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led_yellow",
+      "top": 0,
+      "left": 360,
+      "attrs": { "color": "yellow", "label": "NEAR_FULL" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r_yellow",
+      "top": 10,
+      "left": 420,
+      "attrs": { "value": "220" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led_red",
+      "top": 60,
+      "left": 360,
+      "attrs": { "color": "red", "label": "FULL" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r_red",
+      "top": 70,
+      "left": 420,
+      "attrs": { "value": "220" }
+    },
+    {
+      "type": "wokwi-buzzer",
+      "id": "buzzer",
+      "top": 130,
+      "left": 360,
+      "attrs": { "volume": "0.2" }
+    },
+    {
+      "type": "wokwi-servo",
+      "id": "servo_lid",
+      "top": 320,
+      "left": 80,
+      "attrs": { "label": "Servo Nắp (SG90)" }
+    },
+    {
+      "type": "wokwi-servo",
+      "id": "servo_sorter",
+      "top": 320,
+      "left": -80,
+      "attrs": { "label": "Servo Bập bênh 2 ngăn" }
+    },
+    {
+      "type": "wokwi-relay-module",
+      "id": "relay",
+      "top": 220,
+      "left": 280,
+      "attrs": { "label": "Relay 1 Kênh (5V)" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r_relay",
+      "top": 360,
+      "left": 280,
+      "attrs": { "value": "220" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led_relay_load",
+      "top": 350,
+      "left": 360,
+      "attrs": { "color": "purple", "label": "Tải UV-C / Bơm 5V" }
+    }
+  ],
+  "connections": [
+    [ "oled:VCC", "esp:VIN", "red", [ "v0" ] ],
+    [ "oled:GND", "esp:GND.1", "black", [ "v0" ] ],
+    [ "oled:SDA", "esp:D22", "cyan", [ "v0" ] ],
+    [ "oled:SCL", "esp:D23", "magenta", [ "v0" ] ],
+
+    [ "front_sensor:VCC", "esp:VIN", "red", [ "v0" ] ],
+    [ "front_sensor:GND", "esp:GND.1", "black", [ "v0" ] ],
+    [ "front_sensor:TRIG", "esp:D5", "orange", [ "v0" ] ],
+    [ "front_sensor:ECHO", "esp:D18", "gold", [ "v0" ] ],
+
+    [ "mq135:VCC", "esp:VIN", "red", [ "v0" ] ],
+    [ "mq135:GND", "esp:GND.1", "black", [ "v0" ] ],
+    [ "mq135:SIG", "esp:D34", "yellow", [ "v0" ] ],
+
+    [ "flame_sensor:VCC", "esp:VIN", "red", [ "v0" ] ],
+    [ "flame_sensor:GND", "esp:GND.1", "black", [ "v0" ] ],
+    [ "flame_sensor:SIG", "esp:D35", "red", [ "v0" ] ],
+
+    [ "loadcell:VCC", "esp:VIN", "red", [ "v0" ] ],
+    [ "loadcell:GND", "esp:GND.1", "black", [ "v0" ] ],
+    [ "loadcell:SIG", "esp:D33", "green", [ "v0" ] ],
+
+    [ "btn_reset:1.l", "esp:D15", "orange", [ "v0" ] ],
+    [ "btn_reset:2.l", "esp:GND.2", "black", [ "v0" ] ],
+
+    [ "lid_sensor:VCC", "esp:VIN", "red", [ "v0" ] ],
+    [ "lid_sensor:GND", "esp:GND.1", "black", [ "v0" ] ],
+    [ "lid_sensor:TRIG", "esp:D19", "green", [ "v0" ] ],
+    [ "lid_sensor:ECHO", "esp:D21", "blue", [ "v0" ] ],
+
+    [ "esp:D25", "r_green:1", "green", [ "v0" ] ],
+    [ "r_green:2", "led_green:A", "green", [ "v0" ] ],
+    [ "led_green:C", "esp:GND.2", "black", [ "v0" ] ],
+
+    [ "esp:D26", "r_yellow:1", "orange", [ "v0" ] ],
+    [ "r_yellow:2", "led_yellow:A", "orange", [ "v0" ] ],
+    [ "led_yellow:C", "esp:GND.2", "black", [ "v0" ] ],
+
+    [ "esp:D27", "r_red:1", "red", [ "v0" ] ],
+    [ "r_red:2", "led_red:A", "red", [ "v0" ] ],
+    [ "led_red:C", "esp:GND.2", "black", [ "v0" ] ],
+
+    [ "buzzer:1", "esp:D4", "gold", [ "v0" ] ],
+    [ "buzzer:2", "esp:GND.1", "black", [ "v0" ] ],
+
+    [ "servo_lid:V+", "esp:VIN", "red", [ "v0" ] ],
+    [ "servo_lid:GND", "esp:GND.2", "black", [ "v0" ] ],
+    [ "servo_lid:PWM", "esp:D13", "purple", [ "v0" ] ],
+
+    [ "servo_sorter:V+", "esp:VIN", "red", [ "v0" ] ],
+    [ "servo_sorter:GND", "esp:GND.2", "black", [ "v0" ] ],
+    [ "servo_sorter:PWM", "esp:D14", "magenta", [ "v0" ] ],
+
+    [ "relay:VCC", "esp:VIN", "red", [ "v0" ] ],
+    [ "relay:GND", "esp:GND.2", "black", [ "v0" ] ],
+    [ "relay:IN", "esp:D32", "purple", [ "v0" ] ],
+
+    [ "relay:COM", "esp:VIN", "red", [ "v0" ] ],
+    [ "relay:NO", "r_relay:1", "purple", [ "v0" ] ],
+    [ "r_relay:2", "led_relay_load:A", "purple", [ "v0" ] ],
+    [ "led_relay_load:C", "esp:GND.2", "black", [ "v0" ] ]
+  ],
+  "dependencies": {}
+}

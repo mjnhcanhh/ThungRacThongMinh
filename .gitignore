@@ -1,0 +1,36 @@
+# PlatformIO & IDE
+.pio/
+.vscode/
+
+# Python & Virtual Environments
+.venv/
+venv/
+ENV/
+env/
+*.pyc
+__pycache__/
+*.pyo
+*.pyd
+.pytest_cache/
+
+# Environment Secrets
+.env
+.env.local
+.env.*.local
+**/.env
+
+# Databases & Local Logs
+smartbin.db
+*.sqlite
+*.sqlite3
+*.log
+temp_*
+*.bak
+
+# Microsoft Office temporary files
+~$*.docx
+~$*.doc
+
+# Operating System
+.DS_Store
+Thumbs.db

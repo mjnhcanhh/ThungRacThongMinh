@@ -1,0 +1,623 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Hệ Thống Quản Lý Thùng Rác Đô Thị Thông Minh - Smart City Fleet</title>
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Font Awesome Icons -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <!-- Google Fonts: Inter -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+    <!-- Leaflet.js for Interactive GIS Map -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <!-- Chart.js for Historical Curves -->
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        body { font-family: 'Inter', sans-serif; }
+        #gisMap { height: 380px; border-radius: 1rem; z-index: 10; }
+        .leaflet-popup-content-wrapper { background: #1e293b; color: #f8fafc; border-radius: 0.75rem; border: 1px solid #334155; }
+        .leaflet-popup-tip { background: #1e293b; }
+    </style>
+</head>
+<body class="bg-slate-900 text-slate-100 min-h-screen font-sans antialiased flex flex-col">
+
+    <!-- TOP NAVIGATION BAR -->
+    <header class="bg-slate-800/95 backdrop-blur border-b border-slate-700/80 sticky top-0 z-50">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
+            <div class="flex items-center space-x-3">
+                <div class="w-10 h-10 rounded-xl bg-gradient-to-tr from-emerald-600 to-teal-400 flex items-center justify-center shadow-lg shadow-emerald-500/20">
+                    <i class="fa-solid fa-city text-white text-lg"></i>
+                </div>
+                <div>
+                    <div class="flex items-center space-x-2">
+                        <h1 class="text-lg font-bold text-white tracking-tight">SMART CITY WASTE MANAGEMENT</h1>
+                        <span class="px-2 py-0.5 text-xs font-semibold rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">FLEET IOT</span>
+                    </div>
+                    <p class="text-xs text-slate-400">Đồ án IoT - Nhóm 13 (Võ Minh Cảnh & Hồ Thị Thanh Nhã)</p>
+                </div>
+            </div>
+
+            <div class="flex items-center space-x-3">
+                <div id="connectionStatusBadge" class="flex items-center space-x-2 px-3 py-1.5 rounded-full text-xs font-semibold bg-slate-700 text-slate-300">
+                    <span class="w-2 h-2 rounded-full bg-slate-400"></span>
+                    <span>Đang kết nối...</span>
+                </div>
+                <button onclick="fetchDashboardData()" class="p-2 rounded-lg bg-slate-700/60 hover:bg-slate-700 text-slate-300 transition" title="Làm mới">
+                    <i class="fa-solid fa-arrows-rotate text-sm" id="refreshIcon"></i>
+                </button>
+            </div>
+        </div>
+    </header>
+
+    <!-- MAIN DASHBOARD CONTENT -->
+    <main class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+
+        <!-- ALERT BANNER CONTAINER -->
+        <div id="alertBannerContainer" class="space-y-3"></div>
+
+        <!-- KPI & MULTI-SENSOR STATS -->
+        <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+            <div class="bg-slate-800/80 rounded-xl p-4 border border-slate-700/70">
+                <div class="text-[11px] text-slate-400 uppercase font-semibold">Thùng rác chính</div>
+                <div class="text-xl font-extrabold text-white mt-1">BIN_01</div>
+                <div id="badgeBin01Status" class="text-xs text-emerald-400 font-bold mt-0.5">NORMAL</div>
+            </div>
+            <div class="bg-slate-800/80 rounded-xl p-4 border border-slate-700/70">
+                <div class="text-[11px] text-slate-400 uppercase font-semibold">Mức đầy hiện tại</div>
+                <div id="kpiFillPercent" class="text-xl font-extrabold text-emerald-400 mt-1">0.0%</div>
+                <div id="kpiDistance" class="text-xs text-slate-400 mt-0.5">(30.0 cm)</div>
+            </div>
+            <div class="bg-slate-800/80 rounded-xl p-4 border border-slate-700/70">
+                <div class="text-[11px] text-slate-400 uppercase font-semibold">Dự báo AI rác đầy</div>
+                <div id="kpiAiPrediction" class="text-xl font-extrabold text-purple-400 mt-1">Ổn định</div>
+                <div class="text-xs text-slate-400 mt-0.5">Time-series Trend</div>
+            </div>
+            <div class="bg-slate-800/80 rounded-xl p-4 border border-slate-700/70">
+                <div class="text-[11px] text-slate-400 uppercase font-semibold">Pin / Năng lượng mặt trời</div>
+                <div id="kpiBattery" class="text-xl font-extrabold text-sky-400 mt-1">96%</div>
+                <div class="text-xs text-emerald-400 mt-0.5"><i class="fa-solid fa-solar-panel mr-1"></i> Solar Sạc tốt</div>
+            </div>
+            <div class="bg-slate-800/80 rounded-xl p-4 border border-slate-700/70">
+                <div class="text-[11px] text-slate-400 uppercase font-semibold">Nhiệt độ thùng</div>
+                <div id="kpiTemp" class="text-xl font-extrabold text-amber-400 mt-1">29.5°C</div>
+                <div class="text-xs text-slate-400 mt-0.5">An toàn, không cháy</div>
+            </div>
+            <div class="bg-slate-800/80 rounded-xl p-4 border border-slate-700/70">
+                <div class="text-[11px] text-slate-400 uppercase font-semibold">Khối lượng ước tính</div>
+                <div id="kpiWeight" class="text-xl font-extrabold text-indigo-400 mt-1">0.0 kg</div>
+                <div class="text-xs text-slate-400 mt-0.5">Load estimation</div>
+            </div>
+        </div>
+
+        <!-- GIS MAP & VEHICLE ROUTING OPTIMIZER SECTION -->
+        <div class="bg-slate-800/80 rounded-2xl p-6 border border-slate-700/70 shadow-lg space-y-4">
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-700">
+                <div>
+                    <h2 class="text-lg font-bold text-white flex items-center">
+                        <i class="fa-solid fa-map-location-dot text-emerald-400 mr-2"></i>
+                        Bản Đồ Số Không Gian GIS & Tối Ưu Lộ Trình Xe Gom Rác (Smart VRP)
+                    </h2>
+                    <p class="text-xs text-slate-400 mt-0.5">Hiển thị tọa độ cụm thùng rác đô thị thời gian thực và thuật toán tìm đường ngắn nhất</p>
+                </div>
+                <div class="flex items-center space-x-2">
+                    <button onclick="triggerRouteOptimization()" class="px-4 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-500 hover:from-emerald-500 hover:to-teal-400 text-white font-bold text-xs shadow-lg shadow-emerald-500/20 transition flex items-center">
+                        <i class="fa-solid fa-route mr-1.5"></i> Tối ưu hóa lộ trình xe gom
+                    </button>
+                </div>
+            </div>
+
+            <!-- Route Optimization Result Card (Hidden by default, shown when optimized) -->
+            <div id="routeResultBanner" class="hidden p-4 rounded-xl bg-slate-900/90 border border-emerald-500/40 text-xs text-slate-200">
+                <div class="flex items-center justify-between font-bold text-emerald-400 text-sm mb-2">
+                    <span class="flex items-center"><i class="fa-solid fa-truck mr-2"></i> Kết Quả Lộ Trình Tối Ưu (Thuật toán Nearest Neighbor)</span>
+                    <span id="routeStatsSavings" class="px-2.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-xs border border-emerald-500/30">Tiết kiệm 38.5% nhiên liệu</span>
+                </div>
+                <div id="routeDetailsContent" class="space-y-1 text-slate-300"></div>
+            </div>
+
+            <!-- Leaflet Map Container -->
+            <div id="gisMap"></div>
+        </div>
+
+        <!-- ROW: HISTORICAL CHART & CONTROL PANEL -->
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+
+            <!-- LEFT 2 COLS: CHART & TASKS -->
+            <div class="lg:col-span-2 space-y-6">
+
+                <!-- HISTORICAL CURVE CHART -->
+                <div class="bg-slate-800/80 rounded-2xl p-6 border border-slate-700/70 shadow-lg">
+                    <div class="flex items-center justify-between pb-3 border-b border-slate-700">
+                        <div>
+                            <h3 class="text-md font-bold text-white flex items-center">
+                                <i class="fa-solid fa-chart-area text-sky-400 mr-2"></i>
+                                Biểu Đồ Diễn Biến Mức Đầy Thời Gian Thực
+                            </h3>
+                            <p class="text-xs text-slate-400 mt-0.5">Dữ liệu thô từ cảm biến nắp sau khi lọc trung vị 5 mẫu</p>
+                        </div>
+                        <span class="text-xs text-slate-400 font-mono">BIN_01 Telemetry</span>
+                    </div>
+                    <div class="mt-4 h-64">
+                        <canvas id="fillChart"></canvas>
+                    </div>
+                </div>
+
+                <!-- WORKFLOW CONTROL CARD -->
+                <div class="bg-slate-800/80 rounded-2xl p-6 border border-slate-700/70 shadow-lg">
+                    <div class="flex items-center justify-between pb-4 border-b border-slate-700">
+                        <div>
+                            <h3 class="text-md font-bold text-white flex items-center">
+                                <i class="fa-solid fa-clipboard-check text-emerald-400 mr-2"></i>
+                                Quy Trình Thu Gom Rác & Xác Thực Quét QR
+                            </h3>
+                            <p class="text-xs text-slate-400 mt-0.5">Nhân viên tiếp nhận, mở nắp thu gom và đóng nắp đo nghiệm thu</p>
+                        </div>
+                        <span id="taskCountBadge" class="px-2.5 py-1 rounded-full text-xs font-bold bg-slate-700 text-slate-300">0 Tasks</span>
+                    </div>
+                    <div class="mt-4 space-y-3" id="taskListContainer"></div>
+                </div>
+
+            </div>
+
+            <!-- RIGHT 1 COL: HARDWARE STATUS & SPECIFICATIONS -->
+            <div class="space-y-6">
+
+                <!-- BIN_01 DETAILED HARDWARE CARD -->
+                <div class="bg-slate-800/80 rounded-2xl p-5 border border-slate-700/70 shadow-lg space-y-4">
+                    <div class="flex justify-between items-center pb-3 border-b border-slate-700">
+                        <span class="font-bold text-white flex items-center">
+                            <i class="fa-solid fa-microchip text-emerald-400 mr-2"></i>
+                            Phần Cứng BIN_01 (ESP32)
+                        </span>
+                        <span id="badgeDeviceOnline" class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-slate-700 text-slate-300">OFFLINE</span>
+                    </div>
+
+                    <!-- Visual Lid Status -->
+                    <div class="p-4 rounded-xl bg-slate-900/60 border border-slate-700/80 flex items-center space-x-3">
+                        <div id="lidIconBox" class="w-12 h-12 rounded-xl bg-slate-800 flex items-center justify-center text-xl text-slate-400">
+                            <i class="fa-solid fa-box-archive"></i>
+                        </div>
+                        <div>
+                            <div id="textLidAngle" class="text-base font-bold text-white">0° (Nắp đóng)</div>
+                            <div class="text-[11px] text-slate-400">Servo SG90 - GPIO 13</div>
+                        </div>
+                    </div>
+
+                    <!-- Sensor Measure Quality -->
+                    <div class="p-4 rounded-xl bg-slate-900/60 border border-slate-700/80 flex items-center space-x-3">
+                        <div id="measureIconBox" class="w-12 h-12 rounded-xl bg-emerald-500/10 text-emerald-400 flex items-center justify-center text-xl">
+                            <i class="fa-solid fa-shield-halved"></i>
+                        </div>
+                        <div>
+                            <div id="textMeasureQuality" class="text-base font-bold text-emerald-400">Tín hiệu tốt (OK)</div>
+                            <div class="text-[11px] text-slate-400">Lọc trung vị 5 mẫu / 2.0s</div>
+                        </div>
+                    </div>
+
+                    <div class="text-[11px] text-amber-400/90 bg-amber-500/10 p-2.5 rounded-lg border border-amber-500/20 italic">
+                        <i class="fa-solid fa-circle-info mr-1"></i> Trạng thái nắp suy ra từ lệnh điều khiển Servo. Cảm biến trước mở nắp hoạt động non-blocking kể cả khi mất mạng.
+                    </div>
+                </div>
+
+                <!-- TELEGRAM BOT ALERT PANEL -->
+                <div class="bg-slate-800/80 rounded-2xl p-5 border border-slate-700/70 shadow-lg text-xs space-y-3">
+                    <div class="flex items-center justify-between pb-2 border-b border-slate-700">
+                        <span class="font-bold text-white flex items-center">
+                            <i class="fa-brands fa-telegram text-sky-400 text-lg mr-2"></i>
+                            Bot @Mjnhhcanhh_bot
+                        </span>
+                        <span class="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-bold text-[10px]">Tự động dò Chat ID</span>
+                    </div>
+                    <p class="text-slate-300">
+                        Hệ thống kết nối trực tiếp với tài khoản Telegram của bạn. Chống gửi lặp (Anti-spam): chỉ báo khi mới FULL và nhắc nhở sau 15 phút.
+                    </p>
+                    <button onclick="testTelegramAlert()" class="w-full py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-bold transition flex items-center justify-center">
+                        <i class="fa-solid fa-paper-plane mr-2"></i> Gửi thử tin nhắn kiểm tra
+                    </button>
+                </div>
+
+            </div>
+
+        </div>
+
+        <!-- TELEMETRY LOGS TABLE -->
+        <div class="bg-slate-800/80 rounded-2xl p-6 border border-slate-700/70 shadow-lg">
+            <div class="flex items-center justify-between pb-4 border-b border-slate-700">
+                <div>
+                    <h3 class="text-md font-bold text-white flex items-center">
+                        <i class="fa-solid fa-list-check text-blue-400 mr-2"></i>
+                        Nhật Ký Dữ Liệu Cảm Biến Gần Nhất (20 Bản ghi)
+                    </h3>
+                    <p class="text-xs text-slate-400 mt-0.5">Bao gồm khoảng cách, mức rác, chất lượng đo, mức pin và nhiệt độ môi trường</p>
+                </div>
+                <span class="text-xs text-slate-400 font-mono">Bảng: telemetry_logs</span>
+            </div>
+            <div class="mt-4 overflow-x-auto">
+                <table class="w-full text-left text-xs text-slate-300">
+                    <thead class="bg-slate-900/60 uppercase font-semibold text-slate-400 border-b border-slate-700">
+                        <tr>
+                            <th class="py-2.5 px-3">Thời gian</th>
+                            <th class="py-2.5 px-3">Thiết bị</th>
+                            <th class="py-2.5 px-3">Khoảng cách</th>
+                            <th class="py-2.5 px-3">Mức đầy</th>
+                            <th class="py-2.5 px-3">Trạng thái</th>
+                            <th class="py-2.5 px-3">Nắp</th>
+                            <th class="py-2.5 px-3">Pin</th>
+                            <th class="py-2.5 px-3">Nhiệt độ</th>
+                            <th class="py-2.5 px-3">Chất lượng</th>
+                        </tr>
+                    </thead>
+                    <tbody id="telemetryLogsBody" class="divide-y divide-slate-700/50 font-mono">
+                        <tr><td colspan="9" class="text-center py-4 text-slate-500">Chưa có dữ liệu</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+    </main>
+
+    <!-- FOOTER -->
+    <footer class="bg-slate-900 border-t border-slate-800 py-4 text-center text-xs text-slate-500">
+        Đồ án Môn học: Internet of Things (IoT) • Smart Waste Bin System (BIN_01) • Nhóm 13 (2026)
+    </footer>
+
+    <!-- JAVASCRIPT & GIS LEAFLET & CHART.JS -->
+    <script>
+        let map = null;
+        let binMarkers = {};
+        let routeLayer = null;
+        let fillChart = null;
+
+        function getApiUrl(path) {
+            return path;
+        }
+
+        // 1. KHỞI TẠO BẢN ĐỒ SỐ GIS LEAFLET
+        function initLeafletMap() {
+            // Tọa độ trung tâm khuôn viên trường (10.8018, 106.6385)
+            map = L.map('gisMap').setView([10.801800, 106.638500], 17);
+
+            // Nền bản đồ OpenStreetMap Dark Style
+            L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', {
+                attribution: '&copy; OpenStreetMap contributors &copy; CARTO',
+                maxZoom: 19
+            }).addTo(map);
+
+            // Marker Trạm điều phối Depot
+            const depotIcon = L.divIcon({
+                className: 'custom-depot-marker',
+                html: `<div style="background:#0284c7;color:white;padding:4px 8px;border-radius:8px;font-weight:bold;font-size:11px;border:2px solid white;box-shadow:0 2px 6px rgba(0,0,0,0.4);white-space:nowrap;"><i class="fa-solid fa-warehouse mr-1"></i>Trạm xe gom</div>`,
+                iconSize: [110, 30],
+                iconAnchor: [55, 15]
+            });
+            L.marker([10.801500, 106.638000], { icon: depotIcon }).addTo(map).bindPopup("<b>Trạm điều phối trung tâm</b><br>Xuất phát và tập kết rác thải.");
+        }
+
+        function updateMapMarkers(fleet) {
+            if (!map || !fleet) return;
+
+            fleet.forEach(bin => {
+                const lat = bin.latitude;
+                const lng = bin.longitude;
+                let colorBg = '#22c55e'; // Green
+                if (bin.bin_status === 'FULL') colorBg = '#ef4444'; // Red
+                else if (bin.bin_status === 'NEAR_FULL') colorBg = '#f59e0b'; // Yellow
+
+                const markerHtml = `
+                    <div style="background:${colorBg};color:white;padding:5px 9px;border-radius:9999px;font-weight:bold;font-size:11px;border:2px solid white;box-shadow:0 3px 8px rgba(0,0,0,0.4);display:flex;align-items:center;gap:4px;">
+                        <i class="fa-solid fa-trash-can"></i>
+                        <span>${bin.device_id} (${parseFloat(bin.fill_percent).toFixed(0)}%)</span>
+                    </div>
+                `;
+                const customIcon = L.divIcon({
+                    className: `marker-${bin.device_id}`,
+                    html: markerHtml,
+                    iconSize: [100, 30],
+                    iconAnchor: [50, 15]
+                });
+
+                if (binMarkers[bin.device_id]) {
+                    binMarkers[bin.device_id].setIcon(customIcon);
+                    binMarkers[bin.device_id].setLatLng([lat, lng]);
+                } else {
+                    const marker = L.marker([lat, lng], { icon: customIcon }).addTo(map);
+                    marker.bindPopup(`
+                        <div style="padding:4px;">
+                            <b style="font-size:13px;color:#38bdf8;">${bin.device_id} - ${bin.location}</b><br>
+                            <span style="font-size:12px;">📊 Mức rác: <b>${parseFloat(bin.fill_percent).toFixed(1)}%</b> (${bin.bin_status})</span><br>
+                            <span style="font-size:12px;">🔋 Pin: <b>${bin.battery_pct}%</b> | 🌡️ Nhiệt độ: <b>${bin.temperature_c}°C</b></span><br>
+                            <span style="font-size:12px;">⚖️ Khối lượng: <b>${bin.est_weight_kg} kg</b></span>
+                        </div>
+                    `);
+                    binMarkers[bin.device_id] = marker;
+                }
+            });
+        }
+
+        // 2. THUẬT TOÁN TỐI ƯU HÓA LỘ TRÌNH XE GOM RÁC (VRP)
+        async function triggerRouteOptimization() {
+            try {
+                const res = await fetch(getApiUrl('/api/route-optimize'));
+                const data = await res.json();
+
+                const banner = document.getElementById('routeResultBanner');
+                const content = document.getElementById('routeDetailsContent');
+                banner.classList.remove('hidden');
+
+                let stopsText = `1. Xuất phát: <b>${data.depot.name}</b>`;
+                const pathCoords = [[data.depot.lat, data.depot.lng]];
+
+                data.stops.forEach((stop, idx) => {
+                    stopsText += ` ➔ ${idx + 2}. <b>${stop.device_id} (${stop.fill_percent}%)</b> [${stop.segment_distance_m}m]`;
+                    pathCoords.push([stop.lat, stop.lng]);
+                });
+                pathCoords.push([data.depot.lat, data.depot.lng]);
+                stopsText += ` ➔ Trở về Trạm.`;
+
+                content.innerHTML = `
+                    <div>• <b>Chuỗi lộ trình:</b> ${stopsText}</div>
+                    <div class="mt-1">• <b>Tổng cự ly di chuyển:</b> <span class="text-emerald-400 font-bold font-mono">${data.total_distance_m} mét</span> (So với tuyến thủ công giảm được <span class="text-emerald-400 font-bold">${data.saved_distance_m}m</span>).</div>
+                    <div>• <b>Thời gian ước tính:</b> ~${data.estimated_duration_mins} phút hoàn tất ca gom.</div>
+                `;
+
+                // Vẽ đường nối Polyline trên bản đồ
+                if (routeLayer) map.removeLayer(routeLayer);
+                routeLayer = L.polyline(pathCoords, { color: '#06b6d4', weight: 4, dashArray: '8, 8', opacity: 0.9 }).addTo(map);
+                map.fitBounds(routeLayer.getBounds(), { padding: [50, 50] });
+
+            } catch (err) {
+                alert("Lỗi khi tối ưu hóa lộ trình: " + err.message);
+            }
+        }
+
+        // 3. KHỞI TẠO BIỂU ĐỒ DIỄN BIẾN MỨC ĐẦY (CHART.JS)
+        function initFillChart() {
+            const ctx = document.getElementById('fillChart').getContext('2d');
+            fillChart = new Chart(ctx, {
+                type: 'line',
+                data: {
+                    labels: [],
+                    datasets: [{
+                        label: 'Mức rác BIN_01 (%)',
+                        data: [],
+                        borderColor: '#22c55e',
+                        backgroundColor: 'rgba(34, 197, 94, 0.1)',
+                        borderWidth: 2,
+                        tension: 0.3,
+                        fill: true,
+                        pointRadius: 3
+                    }]
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    scales: {
+                        y: {
+                            min: 0, max: 100,
+                            grid: { color: 'rgba(51, 65, 85, 0.5)' },
+                            ticks: { color: '#94a3b8' }
+                        },
+                        x: {
+                            grid: { color: 'rgba(51, 65, 85, 0.3)' },
+                            ticks: { color: '#94a3b8', maxRotation: 0 }
+                        }
+                    },
+                    plugins: {
+                        legend: { labels: { color: '#cbd5e1' } }
+                    }
+                }
+            });
+        }
+
+        function updateFillChartData(logs) {
+            if (!fillChart || !logs) return;
+            const reversed = [...logs].reverse().slice(-15);
+            fillChart.data.labels = reversed.map(l => new Date(l.created_at).toLocaleTimeString('vi-VN'));
+            fillChart.data.datasets[0].data = reversed.map(l => parseFloat(l.fill_percent || 0));
+
+            // Đổi màu đường line theo ngưỡng
+            const lastVal = reversed.length > 0 ? parseFloat(reversed[reversed.length - 1].fill_percent || 0) : 0;
+            if (lastVal >= 90) {
+                fillChart.data.datasets[0].borderColor = '#ef4444';
+                fillChart.data.datasets[0].backgroundColor = 'rgba(239, 68, 68, 0.15)';
+            } else if (lastVal >= 70) {
+                fillChart.data.datasets[0].borderColor = '#f59e0b';
+                fillChart.data.datasets[0].backgroundColor = 'rgba(245, 158, 11, 0.15)';
+            } else {
+                fillChart.data.datasets[0].borderColor = '#22c55e';
+                fillChart.data.datasets[0].backgroundColor = 'rgba(34, 197, 94, 0.15)';
+            }
+            fillChart.update();
+        }
+
+        // 4. LẤY VÀ CẬP NHẬT DỮ LIỆU TỰ ĐỘNG
+        async function fetchDashboardData() {
+            try {
+                const res = await fetch(getApiUrl('/api/dashboard'));
+                if (!res.ok) throw new Error("HTTP error " + res.status);
+                const data = await res.json();
+                renderDashboard(data);
+                updateConnectionStatus(true);
+            } catch (err) {
+                updateConnectionStatus(false);
+            }
+        }
+
+        function updateConnectionStatus(online) {
+            const badge = document.getElementById('connectionStatusBadge');
+            if (online) {
+                badge.className = "flex items-center space-x-2 px-3 py-1.5 rounded-full text-xs font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30";
+                badge.innerHTML = `<span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span><span>Smart City Online</span>`;
+            } else {
+                badge.className = "flex items-center space-x-2 px-3 py-1.5 rounded-full text-xs font-semibold bg-rose-500/20 text-rose-300 border border-rose-500/30";
+                badge.innerHTML = `<span class="w-2 h-2 rounded-full bg-rose-400"></span><span>Mất kết nối</span>`;
+            }
+        }
+
+        function renderDashboard(data) {
+            const { device, fleet, active_alert, tasks, recent_logs, ai_prediction_mins, maintenance_overdue } = data;
+
+            // Cập nhật Bản đồ số GIS
+            if (fleet) updateMapMarkers(fleet);
+
+            // Cập nhật Biểu đồ
+            if (recent_logs) updateFillChartData(recent_logs);
+
+            // Cập nhật KPIs
+            if (device) {
+                const fill = parseFloat(device.fill_percent || 0);
+                document.getElementById('kpiFillPercent').textContent = fill.toFixed(1) + '%';
+                document.getElementById('kpiDistance').textContent = `(${parseFloat(device.distance_cm || 30).toFixed(1)} cm)`;
+                document.getElementById('kpiBattery').textContent = (device.battery_pct || 96) + '%';
+                document.getElementById('kpiTemp').textContent = (device.temperature_c || 29.5) + '°C';
+                document.getElementById('kpiWeight').textContent = (device.est_weight_kg || (fill * 0.12)).toFixed(1) + ' kg';
+
+                const badgeStatus = document.getElementById('badgeBin01Status');
+                badgeStatus.textContent = device.bin_status;
+                if (device.bin_status === 'FULL') badgeStatus.className = "text-xs text-rose-400 font-bold mt-0.5 animate-pulse";
+                else if (device.bin_status === 'NEAR_FULL') badgeStatus.className = "text-xs text-amber-400 font-bold mt-0.5";
+                else badgeStatus.className = "text-xs text-emerald-400 font-bold mt-0.5";
+
+                // AI Prediction
+                const aiEl = document.getElementById('kpiAiPrediction');
+                if (device.bin_status === 'FULL') {
+                    aiEl.textContent = 'ĐÃ ĐẦY!';
+                    aiEl.className = 'text-xl font-extrabold text-rose-400 mt-1';
+                } else if (ai_prediction_mins !== null && ai_prediction_mins !== undefined) {
+                    aiEl.textContent = `~${ai_prediction_mins} phút nữa`;
+                    aiEl.className = 'text-xl font-extrabold text-purple-400 mt-1';
+                } else {
+                    aiEl.textContent = 'Tăng chậm';
+                    aiEl.className = 'text-xl font-extrabold text-slate-300 mt-1';
+                }
+
+                // Hardware Status Box
+                const devOnline = document.getElementById('badgeDeviceOnline');
+                if (device.is_online) {
+                    devOnline.className = "px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30";
+                    devOnline.textContent = "ONLINE";
+                } else {
+                    devOnline.className = "px-2.5 py-0.5 rounded-full text-xs font-bold bg-rose-500/20 text-rose-300 border border-rose-500/30";
+                    devOnline.textContent = "OFFLINE (> 30s)";
+                }
+
+                // Lid & Measure Quality
+                document.getElementById('textLidAngle').textContent = device.lid_state === 'OPEN' ? '90° (Nắp mở)' : '0° (Nắp đóng)';
+                if (device.measure_quality === 'ERROR') {
+                    document.getElementById('textMeasureQuality').textContent = 'LỖI ĐO (Giữ số đo cũ)';
+                    document.getElementById('textMeasureQuality').className = 'text-base font-bold text-rose-400';
+                } else {
+                    document.getElementById('textMeasureQuality').textContent = 'Tín hiệu tốt (OK)';
+                    document.getElementById('textMeasureQuality').className = 'text-base font-bold text-emerald-400';
+                }
+            }
+
+            // Tasks List
+            const taskContainer = document.getElementById('taskListContainer');
+            document.getElementById('taskCountBadge').textContent = `${tasks ? tasks.length : 0} Tasks`;
+            if (tasks && tasks.length > 0) {
+                let html = '';
+                tasks.forEach(t => {
+                    const isPriority = t.task_type === 'PRIORITY';
+                    let actionBtn = '';
+                    if (t.status === 'PENDING') {
+                        actionBtn = `<button onclick="acceptTask(${t.id})" class="px-3 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold mr-1">Tiếp nhận</button>`;
+                    } else if (t.status === 'ACCEPTED') {
+                        actionBtn = `
+                            <button onclick="verifyQrCode(${t.id})" class="px-2.5 py-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-200 text-xs font-bold mr-1" title="Quét mã QR tại thùng"><i class="fa-solid fa-qrcode mr-1"></i>Quét QR</button>
+                            <button onclick="startTask(${t.id})" class="px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold">Bắt đầu thu gom</button>
+                        `;
+                    } else if (t.status === 'IN_PROGRESS') {
+                        actionBtn = `<button onclick="finishTask(${t.id})" class="px-3 py-1 rounded bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold">Kết thúc thu gom</button>`;
+                    } else if (t.status === 'WAITING_VERIFY') {
+                        actionBtn = `<span class="text-xs text-indigo-300 italic"><i class="fa-solid fa-spinner fa-spin mr-1"></i>Đang đo nghiệm thu...</span>`;
+                    }
+
+                    html += `
+                        <div class="p-3.5 rounded-xl bg-slate-900/60 border ${isPriority ? 'border-amber-500/40 bg-amber-500/5' : 'border-slate-700'} flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                            <div>
+                                <div class="flex items-center space-x-2">
+                                    <span class="px-2 py-0.5 rounded text-[10px] font-bold ${isPriority ? 'bg-amber-500/20 text-amber-300' : 'bg-slate-700 text-slate-300'}">${isPriority ? 'ƯU TIÊN' : t.scheduled_time}</span>
+                                    <span class="font-bold text-white text-xs">${t.device_id} - Task #${t.id}</span>
+                                    <span class="text-[11px] text-slate-300">(${t.status})</span>
+                                    ${t.qr_verified ? '<span class="text-[10px] text-emerald-400 font-semibold"><i class="fa-solid fa-circle-check mr-0.5"></i>Đã quét QR</span>' : ''}
+                                </div>
+                                <div class="text-[11px] text-slate-400 mt-1">${t.notes || 'Công việc thu gom rác'}</div>
+                            </div>
+                            <div class="flex items-center self-end sm:self-center">${actionBtn}</div>
+                        </div>
+                    `;
+                });
+                taskContainer.innerHTML = html;
+            }
+
+            // Logs Table
+            const logsTbody = document.getElementById('telemetryLogsBody');
+            if (recent_logs && recent_logs.length > 0) {
+                let html = '';
+                recent_logs.forEach(l => {
+                    html += `
+                        <tr class="hover:bg-slate-800/50">
+                            <td class="py-2 px-3 text-slate-400">${new Date(l.created_at).toLocaleTimeString('vi-VN')}</td>
+                            <td class="py-2 px-3 font-bold text-sky-400">${l.device_id}</td>
+                            <td class="py-2 px-3">${l.distance_cm ? parseFloat(l.distance_cm).toFixed(1) + ' cm' : '--'}</td>
+                            <td class="py-2 px-3 font-bold">${l.fill_percent ? parseFloat(l.fill_percent).toFixed(1) + '%' : '--'}</td>
+                            <td class="py-2 px-3 ${l.bin_status === 'FULL' ? 'text-rose-400 font-bold' : (l.bin_status === 'NEAR_FULL' ? 'text-amber-400' : 'text-emerald-400')}">${l.bin_status}</td>
+                            <td class="py-2 px-3">${l.lid_state}</td>
+                            <td class="py-2 px-3 text-sky-300">${l.battery_pct || 96}%</td>
+                            <td class="py-2 px-3 text-amber-300">${l.temperature_c || 29.5}°C</td>
+                            <td class="py-2 px-3">${l.measure_quality === 'OK' ? '<span class="text-emerald-400">OK</span>' : '<span class="text-rose-400 font-bold">ERROR</span>'}</td>
+                        </tr>
+                    `;
+                });
+                logsTbody.innerHTML = html;
+            }
+        }
+
+        // CÁC HÀM GỌI API THAO TÁC
+        async function acceptTask(id) {
+            await fetch(getApiUrl(`/api/tasks/${id}/accept`), { method: 'POST' });
+            fetchDashboardData();
+        }
+
+        async function startTask(id) {
+            await fetch(getApiUrl(`/api/tasks/${id}/start`), { method: 'POST' });
+            fetchDashboardData();
+        }
+
+        async function finishTask(id) {
+            await fetch(getApiUrl(`/api/tasks/${id}/finish`), { method: 'POST' });
+            fetchDashboardData();
+        }
+
+        async function verifyQrCode(id) {
+            await fetch(getApiUrl(`/api/tasks/${id}/verify-qr`), { method: 'POST' });
+            alert("✅ Đã quét mã QR tại thùng! Xác thực vị trí nhân viên thành công.");
+            fetchDashboardData();
+        }
+
+        async function testTelegramAlert() {
+            try {
+                const res = await fetch(getApiUrl('/api/telegram/test'));
+                const data = await res.json();
+                alert(data.message);
+            } catch (e) {
+                alert("Lỗi kiểm tra Telegram: " + e.message);
+            }
+        }
+
+        // KHỞI ĐỘNG
+        window.addEventListener('DOMContentLoaded', () => {
+            initLeafletMap();
+            initFillChart();
+            fetchDashboardData();
+            setInterval(fetchDashboardData, 2000);
+        });
+    </script>
+</body>
+</html>
