@@ -86,15 +86,15 @@ const float D_EMPTY = 30.0f; // Khoảng cách từ cảm biến tới đáy khi
 const float D_FULL  = 5.0f;  // Khoảng cách từ cảm biến tới bề mặt rác khi đầy (cm)
 
 // Vùng phát hiện của cảm biến trước (mở nắp)
-const float FRONT_DETECT_MIN = 5.0f;  // cm
-const float FRONT_DETECT_MAX = 20.0f; // cm
-const unsigned long FRONT_STABLE_TIME = 500;     // 0.5 giây duy trì ổn định (False-Trigger Filtering)
+const float FRONT_DETECT_MIN = 2.0f;  // cm (hỗ trợ phát hiện siêu nhạy từ 2cm đến 25cm)
+const float FRONT_DETECT_MAX = 25.0f; // cm
+const unsigned long FRONT_STABLE_TIME = 300;     // 0.3 giây duy trì ổn định (nhanh và mượt trên giả lập)
 const unsigned long LID_AUTO_CLOSE_WAIT = 3000;  // 3.0 giây chờ đóng nắp
 
 // Cấu hình chu kỳ đo mức đầy (cảm biến nắp)
-const unsigned long LID_STABILIZE_TIME = 2000;   // 2 giây ổn định sau khi đóng nắp
-const unsigned long FILL_EVAL_CYCLE    = 2000;   // Chu kỳ đánh giá trung vị 2 giây
-const int           FILL_SAMPLE_TARGET = 5;      // 5 mẫu hợp lệ cho mỗi chu kỳ
+const unsigned long LID_STABILIZE_TIME = 500;    // 0.5 giây ổn định sau khi đóng nắp
+const unsigned long FILL_EVAL_CYCLE    = 600;    // Chu kỳ đánh giá trung vị 0.6 giây (nhạy và mượt trên giả lập)
+const int           FILL_SAMPLE_TARGET = 3;      // 3 mẫu hợp lệ cho mỗi chu kỳ lọc trung vị
 
 // Ngưỡng phần trăm mức đầy
 const float THRESHOLD_NEAR_FULL = 70.0f; // %
@@ -103,7 +103,7 @@ const float THRESHOLD_EXIT_FULL = 85.0f; // Thoát FULL khi < 85%
 
 // Cấu hình truyền thông MQTT
 const char* DEVICE_ID       = "BIN_01";
-const unsigned long MQTT_TELEMETRY_INTERVAL = 5000; // 5 giây gửi định kỳ
+const unsigned long MQTT_TELEMETRY_INTERVAL = 1500; // 1.5 giây gửi định kỳ giữ kết nối ổn định
 
 // Cấu hình mạng Wi-Fi và MQTT Broker
 const char* WIFI_SSID       = "Wokwi-GUEST";
@@ -366,7 +366,9 @@ void setup() {
     setupWiFi();
     mqttClient.setServer(MQTT_BROKER, MQTT_PORT);
     mqttClient.setCallback(mqttCallback);
-    mqttClient.setBufferSize(512);
+    mqttClient.setBufferSize(1024);
+    mqttClient.setKeepAlive(60);
+    mqttClient.setSocketTimeout(5);
 
     cycleStartTime = millis();
     Serial.println("[SYSTEM] Khởi tạo thành công toàn bộ hệ thống & Wokwi OLED. Bắt đầu loop.");
@@ -422,7 +424,11 @@ void loop() {
     if (now - lastGasCheckTime >= 500) {
         lastGasCheckTime = now;
         int rawGas = analogRead(PIN_MQ135_GAS);
-        lastGasPpm = 100.0f + ((float)rawGas * 900.0f / 4095.0f);
+        float measuredGas = 100.0f + ((float)rawGas * 900.0f / 4095.0f);
+        if (abs(measuredGas - lastGasPpm) >= 15.0f) {
+            lastGasPpm = measuredGas;
+            stateChanged = true;
+        }
         if (lastGasPpm > 500.0f && !relayState && !firePumpRunning) {
             relayState = true;
             digitalWrite(PIN_RELAY_UVC_FAN, HIGH);
@@ -508,13 +514,13 @@ void loop() {
         Serial.println("[SORTER] Tấm bập bênh phân loại đã quay về vị trí cân bằng 90°.");
     }
 
-    // 11. Cập nhật hiển thị màn hình OLED SSD1306 (Non-blocking, mỗi 350ms)
-    if (oledFound && (now - lastOledUpdateTime >= 350)) {
+    // 11. Cập nhật hiển thị màn hình OLED SSD1306 (Non-blocking, mỗi 1000ms giảm tải CPU Wokwi)
+    if (oledFound && (now - lastOledUpdateTime >= 1000)) {
         lastOledUpdateTime = now;
         updateOledDisplay(now);
     }
 
-    // 12. Gửi bản tin MQTT định kỳ mỗi 5s hoặc ngay khi đổi trạng thái
+    // 12. Gửi bản tin MQTT định kỳ mỗi 1.5s hoặc ngay khi đổi trạng thái
     if (stateChanged) {
         publishTelemetry(true);
         stateChanged = false;
@@ -524,7 +530,7 @@ void loop() {
 }
 
 // ============================================================================
-// 8. ĐỌC KHOẢNG CÁCH SIÊU ÂM NGUYÊN BẢN (PULSEIN TIMEOUT 25MS)
+// 8. ĐỌC KHOẢNG CÁCH SIÊU ÂM NGUYÊN BẢN (PULSEIN TIMEOUT 12MS TỐI ƯU WOKWI)
 // ============================================================================
 float readUltrasonicRaw(uint8_t trigPin, uint8_t echoPin) {
     digitalWrite(trigPin, LOW);
@@ -533,8 +539,8 @@ float readUltrasonicRaw(uint8_t trigPin, uint8_t echoPin) {
     delayMicroseconds(10);
     digitalWrite(trigPin, LOW);
 
-    // Timeout 25000us (~4.3 mét). Nếu không có phản hồi trả về -1.0f
-    unsigned long duration = pulseIn(echoPin, HIGH, 25000);
+    // Timeout 12000us (~2 mét). Đủ đo thùng rác & giúp Wokwi chạy mượt hơn
+    unsigned long duration = pulseIn(echoPin, HIGH, 12000);
     if (duration == 0) {
         return -1.0f; // Timeout
     }
@@ -625,8 +631,8 @@ void handleFillSensor(unsigned long now) {
     if (expectedSample > sampleIndex && sampleIndex < FILL_SAMPLE_TARGET) {
         float rawDist = readUltrasonicRaw(PIN_LID_TRIG, PIN_LID_ECHO);
 
-        // Kiểm tra miền đo hợp lệ của cảm biến trong thùng: 3cm đến 45cm
-        if (rawDist < 3.0f || rawDist > 45.0f || rawDist <= 0.0f) {
+        // Kiểm tra miền đo hợp lệ của cảm biến trong thùng: 1.5cm đến 60cm (tránh báo lỗi khi kéo slider Wokwi về min 2cm)
+        if (rawDist < 1.5f || rawDist > 60.0f || rawDist <= 0.0f) {
             fillSamples[sampleIndex] = -1.0f; // Mẫu lỗi/timeout
             cycleHasError = true;
         } else {
@@ -659,14 +665,19 @@ void evaluateFillCycle() {
         return;
     }
 
-    // Tất cả 5 mẫu đều hợp lệ -> Tìm trung vị (Median)
+    // Tất cả các mẫu đều hợp lệ -> Tìm trung vị (Median)
     std::sort(fillSamples, fillSamples + FILL_SAMPLE_TARGET);
-    float medianDistance = fillSamples[2]; // Mẫu thứ 3 sau khi sắp xếp
+    float medianDistance = fillSamples[FILL_SAMPLE_TARGET / 2]; // Mẫu giữa sau khi sắp xếp
 
     // Công thức tính mức đầy: Fill(%) = ((d_empty - d) / (d_empty - d_full)) * 100
     float calculatedFill = ((D_EMPTY - medianDistance) / (D_EMPTY - D_FULL)) * 100.0f;
     if (calculatedFill < 0.0f) calculatedFill = 0.0f;
     if (calculatedFill > 100.0f) calculatedFill = 100.0f;
+
+    // PHÁT HIỆN THAY ĐỔI MỨC RÁC TỨC THÌ (GỬI TELEMETRY NGAY LẬP TỨC KHÔNG CHỜ TIMER)
+    if (abs(calculatedFill - lastValidFillPercent) >= 1.0f || abs(medianDistance - lastValidDistance) >= 0.5f) {
+        stateChanged = true;
+    }
 
     lastValidDistance = medianDistance;
     lastValidFillPercent = calculatedFill;
@@ -1024,7 +1035,7 @@ void maintainMQTT(unsigned long now) {
     }
 
     if (!mqttClient.connected()) {
-        if (now - lastMqttReconnectTime >= 5000) { // Thử kết nối lại MQTT mỗi 5s
+        if (now - lastMqttReconnectTime >= 1500) { // Thử kết nối lại MQTT nhanh sau 1.5s
             lastMqttReconnectTime = now;
             Serial.printf("[MQTT] Đang kết nối tới Broker: %s:%d ...\n", MQTT_BROKER, MQTT_PORT);
 
@@ -1054,7 +1065,7 @@ void maintainMQTT(unsigned long now) {
 // 17. TIẾP NHẬN LỆNH ĐIỀU KHIỂN MQTT TỪ BACKEND
 // ============================================================================
 void mqttCallback(char* topic, byte* payload, unsigned int length) {
-    char messageBuffer[512];
+    char messageBuffer[1024];
     if (length >= sizeof(messageBuffer)) {
         length = sizeof(messageBuffer) - 1;
     }
@@ -1266,14 +1277,14 @@ void publishTelemetry(bool forcedImmediate) {
     doc["sec_mode"]               = "HMAC_SHA256";
     doc["breach_count"]           = securityBreachCount;
 
-    char outputBuffer[512];
+    char outputBuffer[1024];
     serializeJson(doc, outputBuffer);
 
     bool success = mqttClient.publish(TOPIC_TELEMETRY, outputBuffer, false);
     lastMqttTelemetryTime = millis();
 
     if (success) {
-        Serial.printf("[MQTT TX] [%s] %s\n", forcedImmediate ? "NGAY LẬP TỨC" : "ĐỊNH KỲ 5S", outputBuffer);
+        Serial.printf("[MQTT TX] [%s] %s\n", forcedImmediate ? "NGAY LẬP TỨC" : "ĐỊNH KỲ 1.5S", outputBuffer);
     } else {
         Serial.println("[MQTT TX] Lỗi gửi telemetry!");
     }

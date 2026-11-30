@@ -34,22 +34,41 @@ import time
 import sqlite3
 import asyncio
 import threading
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal
+from enum import Enum
 from typing import Optional, List, Dict, Any
 import route_data
 
 from dotenv import load_dotenv
 load_dotenv()
+_cam_env_path = os.path.join(os.path.dirname(__file__), "esp32_cam_ai", ".env")
+if os.path.exists(_cam_env_path):
+    load_dotenv(_cam_env_path, override=False)
 
+import re
 import hmac
+import socket
+import base64
 import hashlib
 import secrets
+import urllib.parse
+import certifi
+import urllib3
 import requests
 from fastapi import FastAPI, HTTPException, status, Header, Request, Depends, Security
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+try:
+    from google import genai as google_genai
+    from google.genai import errors as google_genai_errors
+    from google.genai import types as google_genai_types
+    HAS_GEMINI_SDK = True
+except ImportError:
+    HAS_GEMINI_SDK = False
 
 # ============================================================================
 # 1. CẤU HÌNH HỆ THỐNG
@@ -67,6 +86,12 @@ MQTT_PASSWORD = os.getenv("MQTT_PASSWORD", "")
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "8910054495:AAFGSaQ-AywdEmmobO7hpI6ywpohNGW3xtM")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+
+# --- CẤU HÌNH GEMINI VISION (ESP32-CAM & WEB AI CLASSIFIER) ---
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+MAX_IMAGE_BYTES = int(os.getenv("MAX_IMAGE_BYTES", 10 * 1024 * 1024))
+gemini_client_instance = None
 
 # --- BẢO MẬT HỆ THỐNG (SECURITY LEVEL 1, 2, 4) ---
 ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "smartbin_sec_admin_2026_xyz9")
@@ -126,12 +151,46 @@ def get_current_user_role(
 DEPOT_COORDS = {"lat": 10.801500, "lng": 106.638000, "name": "Trạm điều phối trung tâm"}
 
 # ============================================================================
-# 2. KHỞI TẠO FASTAPI APP & CORS LOCKDOWN (LEVEL 1)
+# 2. KHỞI TẠO FASTAPI APP, LIFESPAN & CORS LOCKDOWN (LEVEL 1)
 # ============================================================================
+@asynccontextmanager
+async def app_lifespan(_: FastAPI):
+    global gemini_client_instance
+    print("\n" + "="*70)
+    print("  🚀 KHỞI ĐỘNG HỆ THỐNG SMART CITY WASTE MANAGEMENT - BIN_01")
+    print("="*70)
+    db.init_database()
+    start_mqtt_background_loop()
+    monitor_task = asyncio.create_task(system_monitoring_background_worker())
+
+    if HAS_GEMINI_SDK and GEMINI_API_KEY:
+        try:
+            gemini_client_instance = google_genai.Client(
+                api_key=GEMINI_API_KEY,
+                http_options=google_genai_types.HttpOptions(api_version="v1beta"),
+            )
+            print(f"[GEMINI AI] ✅ Sẵn sàng phân loại ảnh qua {GEMINI_MODEL} (/classify, v1beta)")
+        except Exception as exc:
+            print(f"[GEMINI AI] ⚠️ Không thể khởi tạo client: {exc}")
+            gemini_client_instance = None
+    else:
+        print("[GEMINI AI] ℹ️ Chưa bật Gemini Vision (cài 'google-genai' & cấu hình GEMINI_API_KEY nếu dùng ESP32-CAM).")
+
+    yield
+
+    monitor_task.cancel()
+    if gemini_client_instance is not None:
+        try:
+            gemini_client_instance.close()
+        except Exception:
+            pass
+        gemini_client_instance = None
+
 app = FastAPI(
     title="Smart Waste Bin Smart City System - BIN_01",
     description="Hệ thống quản lý cụm thùng rác đô thị thông minh, tối ưu lộ trình xe gom, phân tích dự báo AI & Bảo mật Cấp 1, 2, 4",
-    version="2.4.0"
+    version="2.5.0",
+    lifespan=app_lifespan,
 )
 
 cors_origins = list(set(ALLOWED_ORIGINS + ["http://localhost:8000", "http://127.0.0.1:8000", "*"]))
@@ -315,13 +374,13 @@ class DatabaseManager:
                 );
             """)
 
-            # Seed data duy nhất 1 thùng rác BIN_01
+            # Seed data duy nhất 1 thùng rác BIN_01 (Khởi tạo ban đầu OFFLINE chờ Wokwi kết nối thật)
             cur.execute("SELECT device_id FROM devices WHERE device_id = 'BIN_01';")
             if not cur.fetchone():
                 cur.execute("""
                     INSERT INTO devices (device_id, location, latitude, longitude, is_online, distance_cm, fill_percent, bin_status, lid_state, measure_quality, battery_pct, temperature_c, est_weight_kg)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                """, ('BIN_01', 'Khuôn viên A - Giảng đường 1', 10.801800, 106.638500, 1, 28.50, 5.00, 'NORMAL', 'CLOSED', 'OK', 96, 29.5, 0.85))
+                """, ('BIN_01', 'Khuôn viên A - Giảng đường 1', 10.801800, 106.638500, 0, 30.00, 0.00, 'NORMAL', 'CLOSED', 'OK', 96, 29.5, 0.0))
 
             cur.execute("SELECT id FROM collection_tasks LIMIT 1;")
             if not cur.fetchone():
@@ -354,8 +413,8 @@ class DatabaseManager:
             else:
                 import re
                 sqlite_query = query.replace("%s", "?")
-                sqlite_query = re.sub(r"NOW\(\)\s*-\s*INTERVAL\s*'(\d+)\s*seconds?'", r"datetime('now', '-\1 seconds')", sqlite_query, flags=re.IGNORECASE)
-                sqlite_query = re.sub(r"NOW\(\)\s*-\s*INTERVAL\s*'(\d+)\s*minutes?'", r"datetime('now', '-\1 minutes')", sqlite_query, flags=re.IGNORECASE)
+                sqlite_query = re.sub(r"NOW\(\)\s*-\s*INTERVAL\s*'(\d+)\s*seconds?'", r"datetime('now', 'localtime', '-\1 seconds')", sqlite_query, flags=re.IGNORECASE)
+                sqlite_query = re.sub(r"NOW\(\)\s*-\s*INTERVAL\s*'(\d+)\s*minutes?'", r"datetime('now', 'localtime', '-\1 minutes')", sqlite_query, flags=re.IGNORECASE)
                 sqlite_query = sqlite_query.replace("NOW()", "datetime('now', 'localtime')")
                 if "RETURNING" in sqlite_query:
                     sqlite_query = sqlite_query.split("RETURNING")[0].strip()
@@ -379,6 +438,24 @@ db = DatabaseManager()
 # ============================================================================
 # 4. MODULE GỬI CẢNH BÁO TELEGRAM BOT (CHỐNG LẶP / ANTI-SPAM)
 # ============================================================================
+def _persist_chat_id(chat_id: str):
+    for env_name in [".env", os.path.join("backend", ".env")]:
+        p = os.path.join(os.path.dirname(__file__), env_name)
+        if os.path.exists(p):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    lines = f.readlines()
+                new_lines = []
+                for line in lines:
+                    if line.startswith("TELEGRAM_CHAT_ID="):
+                        new_lines.append(f"TELEGRAM_CHAT_ID={chat_id}\n")
+                    else:
+                        new_lines.append(line)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.writelines(new_lines)
+            except Exception:
+                pass
+
 def detect_telegram_chat_id() -> Optional[str]:
     global TELEGRAM_CHAT_ID
     if not TELEGRAM_BOT_TOKEN:
@@ -386,6 +463,14 @@ def detect_telegram_chat_id() -> Optional[str]:
     try:
         url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates"
         res = requests.get(url, timeout=5).json()
+        # Tự động gỡ Webhook nếu bot bị chiếm quyền bởi webhook ngoài (lỗi 409 Conflict)
+        if not res.get("ok") and res.get("error_code") == 409:
+            try:
+                requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/deleteWebhook", timeout=5)
+                res = requests.get(url, timeout=5).json()
+            except Exception:
+                pass
+
         if res.get("ok") and res.get("result"):
             for update in reversed(res["result"]):
                 if "message" in update and "chat" in update["message"]:
@@ -393,6 +478,7 @@ def detect_telegram_chat_id() -> Optional[str]:
                     user_name = update["message"]["chat"].get("first_name", "User")
                     TELEGRAM_CHAT_ID = chat_id
                     print(f"[TELEGRAM] ✅ Đã kết nối Chat ID: {chat_id} ({user_name})")
+                    _persist_chat_id(chat_id)
                     return chat_id
     except Exception as e:
         pass
@@ -476,44 +562,27 @@ def calculate_haversine_distance(lat1, lon1, lat2, lon2):
 def optimize_waste_collection_route():
     """
     Thuật toán tối ưu hóa lộ trình xe gom rác chuyên dụng (VRP):
-    Tuyến đường bộ thực tế (Google Maps / OpenStreetMap Routing)
-    Kết nối tuần tự: Trạm điều phối -> BIN_01 -> BIN_02 -> BIN_03 -> Trạm điều phối.
-    Độ chính xác cao, uốn lượn 100% theo các ngã rẽ và làn đường phố đô thị.
+    Lấy trực tiếp danh sách thùng rác thực tế trong bảng devices (CSDL).
     """
     all_bins = db.execute_query("SELECT * FROM devices ORDER BY device_id;", fetch_all=True) or []
+    ordered_stops = []
+    prev_lat, prev_lng = DEPOT_COORDS["lat"], DEPOT_COORDS["lng"]
 
-    ordered_stops = [
-        {
-            "stop_order": 1,
-            "device_id": "BIN_01",
-            "location": "Khuôn viên A - Giảng đường 1",
-            "fill_percent": float(next((b["fill_percent"] for b in all_bins if b["device_id"] == "BIN_01"), 7.0)),
-            "bin_status": next((b["bin_status"] for b in all_bins if b["device_id"] == "BIN_01"), "NORMAL"),
-            "lat": 10.8018,
-            "lng": 106.6385,
-            "segment_distance_m": 118.5
-        },
-        {
-            "stop_order": 2,
-            "device_id": "BIN_02",
-            "location": "Thư viện Trung tâm",
-            "fill_percent": float(next((b["fill_percent"] for b in all_bins if b["device_id"] == "BIN_02"), 72.0)),
-            "bin_status": next((b["bin_status"] for b in all_bins if b["device_id"] == "BIN_02"), "NEAR_FULL"),
-            "lat": 10.8032,
-            "lng": 106.6397,
-            "segment_distance_m": 766.2
-        },
-        {
-            "stop_order": 3,
-            "device_id": "BIN_03",
-            "location": "Nhà ăn & Căn-tin sinh viên",
-            "fill_percent": float(next((b["fill_percent"] for b in all_bins if b["device_id"] == "BIN_03"), 96.0)),
-            "bin_status": next((b["bin_status"] for b in all_bins if b["device_id"] == "BIN_03"), "FULL"),
-            "lat": 10.8009,
-            "lng": 106.6372,
-            "segment_distance_m": 2094.3
-        }
-    ]
+    for idx, b in enumerate(all_bins, start=1):
+        lat = float(b.get("latitude") or DEPOT_COORDS["lat"])
+        lng = float(b.get("longitude") or DEPOT_COORDS["lng"])
+        seg_dist = round(calculate_haversine_distance(prev_lat, prev_lng, lat, lng), 1)
+        prev_lat, prev_lng = lat, lng
+        ordered_stops.append({
+            "stop_order": idx,
+            "device_id": b["device_id"],
+            "location": b.get("location") or b["device_id"],
+            "fill_percent": float(b.get("fill_percent") or 0.0),
+            "bin_status": b.get("bin_status") or "NORMAL",
+            "lat": lat,
+            "lng": lng,
+            "segment_distance_m": seg_dist,
+        })
 
     return {
         "depot": DEPOT_COORDS,
@@ -528,10 +597,8 @@ def optimize_waste_collection_route():
             "coordinates": route_data.REAL_ROAD_COORDINATES
         },
         "road_streets": [
-            "Trạm điều phối (Hẻm 508 Trường Chinh)",
-            "Khuôn viên A (BIN_01)",
-            "Thư viện (BIN_02 - Nhất Chi Mai)",
-            "Căn-tin (BIN_03 - Hẻm 1068 Âu Cơ)",
+            "Trạm điều phối trung tâm",
+            *(f"{s['location']} ({s['device_id']})" for s in ordered_stops),
             "Trở về Trạm điều phối trung tâm"
         ]
     }
@@ -539,21 +606,12 @@ def optimize_waste_collection_route():
 # ============================================================================
 # 7. XỬ LÝ TELEMETRY & LOGIC MQTT
 # ============================================================================
-demo_locks = {} # Lưu trữ timestamp hết hạn khóa demo: {device_id: expiry_epoch}
 notified_offline_devices = set() # Tránh spam thông báo Telegram khi mất mạng
+last_fire_alert_mono: dict[str, float] = {} # Chống spam cảnh báo cháy 15 phút từ Wokwi
 
 def process_telemetry_payload(data: dict):
     global notified_offline_devices
     device_id = data.get("device_id", "BIN_01")
-
-    # Nếu đang trong thời gian giữ Demo trên Web -> Tạm ngưng ghi đè bởi Wokwi (tránh bị kéo về sau mỗi 5s)
-    if device_id in demo_locks:
-        if time.time() < demo_locks[device_id]:
-            if device_id not in notified_offline_devices:
-                db.execute_query("UPDATE devices SET is_online = 1, last_seen = NOW() WHERE device_id = %s;", (device_id,), commit=True)
-            return
-        else:
-            demo_locks.pop(device_id, None)
 
     distance = data.get("distance")
     fill_percent = data.get("fill_percent")
@@ -575,8 +633,8 @@ def process_telemetry_payload(data: dict):
     compactor_state = int(data.get("compactor_state", 0))
     flame_detected = int(data.get("flame_detected", 0))
     fire_pump_state = int(data.get("fire_pump_state", 0))
-    chamber_recyclable_pct = float(data.get("chamber_recyclable_pct", 25.0))
-    chamber_organic_pct = float(data.get("chamber_organic_pct", 30.0))
+    chamber_recyclable_pct = float(data.get("chamber_recyclable_pct", 0.0))
+    chamber_organic_pct = float(data.get("chamber_organic_pct", 0.0))
     sorter_angle = int(data.get("sorter_angle", 90))
     auto_lock = int(data.get("auto_lock", 1))
     overweight_alert = int(data.get("overweight_alert", 0))
@@ -602,7 +660,8 @@ def process_telemetry_payload(data: dict):
         # Tính dự báo AI
         predicted_mins = calculate_ai_fill_prediction(device_id)
 
-        # Tự động đóng Relay nếu phát hiện khí gas hữu cơ phân hủy cao (> 500 PPM)
+        # Tự động đóng Relay & bật quạt khử mùi nếu khí gas >= 500 PPM hoặc bơm cháy bật
+        deodorizer_fan_on = 1 if (gas_ppm >= 500.0 or (relay_state == 1 and flame_detected == 0)) else 0
         if gas_ppm > 500.0 or fire_pump_state == 1:
             relay_state = 1
 
@@ -622,6 +681,7 @@ def process_telemetry_payload(data: dict):
                 est_weight_kg = %s,
                 gas_ppm = %s,
                 relay_state = %s,
+                deodorizer_fan_on = %s,
                 battery_volts = %s,
                 solar_power_w = %s,
                 predicted_full_mins = %s,
@@ -638,7 +698,7 @@ def process_telemetry_payload(data: dict):
             WHERE device_id = %s;
         """, (
             distance, fill_percent, bin_status, lid_status, norm_quality, 1 if maintenance else 0, 
-            battery_pct, temperature_c, est_weight_kg, gas_ppm, relay_state, battery_volts, 
+            battery_pct, temperature_c, est_weight_kg, gas_ppm, relay_state, deodorizer_fan_on, battery_volts, 
             solar_power_w, predicted_mins, weight_kg, compactor_state, flame_detected, 
             fire_pump_state, chamber_recyclable_pct, chamber_organic_pct, sorter_angle, 
             auto_lock, overweight_alert, device_id
@@ -654,12 +714,14 @@ def process_telemetry_payload(data: dict):
         # Nếu thiết bị từng bị đánh dấu mất mạng -> gửi thông báo phục hồi
         if device_id in notified_offline_devices:
             notified_offline_devices.discard(device_id)
+            fill_val = float(fill_percent or 0.0)
+            dist_val = f"{float(distance):.1f}" if distance is not None else "--"
             reconnect_msg = (
                 f"✅ <b>[KẾT NỐI MẠNG ĐÃ PHỤC HỒI]</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━\n"
                 f"🗑 <b>Mã thùng:</b> <code>{device_id}</code> ({location})\n"
                 f"📶 <b>Trạng thái:</b> <b>ONLINE TRỞ LẠI</b>\n"
-                f"📊 <b>Mức rác:</b> <b>{fill_percent:.1f}%</b> ({distance} cm)\n"
+                f"📊 <b>Mức rác:</b> <b>{fill_val:.1f}%</b> ({dist_val} cm)\n"
                 f"🔋 <b>Pin/Solar:</b> {battery_pct}% | 🌡️ {temperature_c}°C\n"
                 f"⏰ <b>Thời gian:</b> {datetime.now().strftime('%H:%M:%S %d/%m/%Y')}\n"
                 f"━━━━━━━━━━━━━━━━━━━\n"
@@ -667,6 +729,20 @@ def process_telemetry_payload(data: dict):
             )
             send_telegram_alert(reconnect_msg)
             print(f"[RECONNECT ALERT] Đã gửi thông báo kết nối lại cho {device_id} tới Telegram.")
+
+        # Cảnh báo CHÁY khẩn cấp từ cảm biến Wokwi (chống spam 15 phút)
+        if flame_detected == 1:
+            now_mono = time.monotonic()
+            last_fire = last_fire_alert_mono.get(device_id)
+            if last_fire is None or (now_mono - last_fire) >= 900.0:
+                last_fire_alert_mono[device_id] = now_mono
+                send_telegram_alert(
+                    f"🔥🚒 <b>CẢNH BÁO CHÁY KHẨN CẤP ({device_id})!</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━\n"
+                    f"⚠️ <b>Cảm biến Wokwi báo vượt ngưỡng khói/lửa!</b>\n"
+                    f"💨 <b>Khí gas:</b> {gas_ppm:.0f} PPM | 🌡️ <b>Nhiệt độ:</b> {temperature_c:.1f}°C\n"
+                    f"🛡️ Đã kích hoạt bơm PCCC & khóa chặt nắp!"
+                )
 
         # Xử lý Cảnh báo FULL & Chống spam Telegram
         if bin_status == "FULL":
@@ -688,7 +764,7 @@ def process_telemetry_payload(data: dict):
                 if not existing_task:
                     db.execute_query("""
                         INSERT INTO collection_tasks (device_id, task_type, scheduled_time, assignee, status, fill_before, notes, created_at)
-                        VALUES (%s, 'PRIORITY', NULL, 'Chưa phân công', 'PENDING', %s, 'Tự động kích hoạt do thùng rác đầy (FULL >= 90%)', NOW());
+                        VALUES (%s, 'PRIORITY', NULL, 'Chưa phân công', 'PENDING', %s, 'Tự động kích hoạt do thùng rác đầy (FULL >= 85%)', NOW());
                     """, (device_id, fill_percent), commit=True)
 
                 # Gửi Telegram
@@ -699,7 +775,7 @@ def process_telemetry_payload(data: dict):
                     f"📍 <b>Vị trí:</b> {location}\n"
                     f"📊 <b>Mức đầy:</b> <b>{fill_percent:.1f}%</b> ({distance} cm)\n"
                     f"🔋 <b>Pin/Solar:</b> {battery_pct}% | 🌡️ <b>Nhiệt độ:</b> {temperature_c}°C\n"
-                    f"⚠️ <b>Trạng thái:</b> FULL (3 chu kỳ liên tiếp >= 90%)\n"
+                    f"⚠️ <b>Trạng thái:</b> FULL (>= 85%)\n"
                     f"⏰ <b>Thời gian:</b> {datetime.now().strftime('%H:%M:%S %d/%m/%Y')}\n"
                     f"━━━━━━━━━━━━━━━━━━━\n"
                     f"👉 <i>Đã tạo ca thu gom ưu tiên trên Bản đồ GIS Dashboard.</i>"
@@ -759,8 +835,8 @@ def on_mqtt_message(client, userdata, msg):
         if "telemetry" in msg.topic:
             data = json.loads(payload_str)
             process_telemetry_payload(data)
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[MQTT RX ERROR] {e} | Topic: {msg.topic}")
 
 def calculate_hmac_signature(command: str, device_id: str, timestamp: int, nonce: str) -> str:
     message = f"{command}:{device_id}:{timestamp}:{nonce}"
@@ -806,12 +882,14 @@ def start_mqtt_background_loop():
     mqtt_client_instance.on_message = on_mqtt_message
 
     def mqtt_loop():
+        mqtt_client_instance.reconnect_delay_set(min_delay=1, max_delay=5)
         while True:
             try:
                 mqtt_client_instance.connect(MQTT_BROKER, MQTT_PORT, keepalive=60)
                 mqtt_client_instance.loop_forever()
-            except Exception:
-                time.sleep(5)
+            except Exception as e:
+                print(f"[MQTT WARN] Mất kết nối Broker ({e}), tự kết nối lại sau 2s...")
+                time.sleep(2)
 
     threading.Thread(target=mqtt_loop, daemon=True).start()
 
@@ -820,10 +898,10 @@ async def system_monitoring_background_worker():
     global notified_offline_devices
     while True:
         try:
-            # Phát hiện các thiết bị mới rớt mạng (quá 30s không gửi telemetry)
+            # Phát hiện các thiết bị mới rớt mạng (quá 60s không gửi telemetry - phù hợp tốc độ giả lập Wokwi)
             going_offline = db.execute_query("""
                 SELECT device_id, location, fill_percent FROM devices
-                WHERE is_online = 1 AND last_seen < NOW() - INTERVAL '30 seconds';
+                WHERE is_online = 1 AND last_seen < NOW() - INTERVAL '60 seconds';
             """, fetch_all=True)
 
             if going_offline:
@@ -837,7 +915,7 @@ async def system_monitoring_background_worker():
                             f"⚠️ <b>[CẢNH BÁO MẤT KẾT NỐI MẠNG]</b>\n"
                             f"━━━━━━━━━━━━━━━━━━━\n"
                             f"🗑 <b>Mã thùng:</b> <code>{d_id}</code> ({loc})\n"
-                            f"📶 <b>Trạng thái:</b> <b>OFFLINE</b> (&gt; 30s không nhận Heartbeat)\n"
+                            f"📶 <b>Trạng thái:</b> <b>OFFLINE</b> (&gt; 60s không nhận Heartbeat)\n"
                             f"⚡ <b>Hệ thống chuyển sang:</b> Chế độ Tự Hành Ngoại Tuyến (Edge Autonomous Mode).\n"
                             f"⏰ <b>Thời gian:</b> {datetime.now().strftime('%H:%M:%S %d/%m/%Y')}\n"
                             f"━━━━━━━━━━━━━━━━━━━\n"
@@ -870,15 +948,6 @@ async def system_monitoring_background_worker():
 # ============================================================================
 # 9. LIFECYCLE & REST API ENDPOINTS
 # ============================================================================
-@app.on_event("startup")
-async def on_startup():
-    print("\n" + "="*70)
-    print("  🚀 KHỞI ĐỘNG HỆ THỐNG SMART CITY WASTE MANAGEMENT - BIN_01")
-    print("="*70)
-    db.init_database()
-    start_mqtt_background_loop()
-    asyncio.create_task(system_monitoring_background_worker())
-
 class TaskAcceptRequest(BaseModel):
     assignee: Optional[str] = "Nhân viên trực"
 
@@ -916,6 +985,42 @@ def get_optimized_route():
     """Thuật toán tối ưu lộ trình xe gom rác thông minh (VRP)."""
     return optimize_waste_collection_route()
 
+def _log_device_telemetry_snapshot(dev_id: str, seq_num: int = 1099):
+    """Ghi nhanh 1 điểm lịch sử từ trạng thái thiết bị để biểu đồ 2 ngăn cập nhật tức thì."""
+    d = db.execute_query("SELECT * FROM devices WHERE device_id = %s;", (dev_id,), fetch_one=True)
+    if not d:
+        return
+    db.execute_query("""
+        INSERT INTO telemetry_logs (
+            device_id, distance_cm, fill_percent, bin_status, lid_state, measure_quality,
+            battery_pct, temperature_c, est_weight_kg, seq_num, gas_ppm, relay_state, battery_volts,
+            weight_kg, compactor_state, flame_detected, fire_pump_state, chamber_recyclable_pct,
+            chamber_organic_pct, sorter_angle, auto_lock, overweight_alert, created_at
+        ) VALUES (%s, %s, %s, %s, %s, 'OK', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW());
+    """, (
+        dev_id,
+        float(d["distance_cm"]) if d.get("distance_cm") is not None else 28.5,
+        float(d["fill_percent"]) if d.get("fill_percent") is not None else 0.0,
+        d.get("bin_status") or "NORMAL",
+        d.get("lid_state") or "CLOSED",
+        int(d["battery_pct"]) if d.get("battery_pct") is not None else 96,
+        float(d["temperature_c"]) if d.get("temperature_c") is not None else 29.5,
+        float(d["est_weight_kg"]) if d.get("est_weight_kg") is not None else 0.0,
+        seq_num,
+        float(d["gas_ppm"]) if d.get("gas_ppm") is not None else 280.0,
+        int(d.get("relay_state") or 0),
+        float(d["battery_volts"]) if d.get("battery_volts") is not None else 4.12,
+        float(d["weight_kg"]) if d.get("weight_kg") is not None else 0.0,
+        int(d.get("compactor_state") or 0),
+        int(d.get("flame_detected") or 0),
+        int(d.get("fire_pump_state") or 0),
+        float(d["chamber_recyclable_pct"]) if d.get("chamber_recyclable_pct") is not None else 0.0,
+        float(d["chamber_organic_pct"]) if d.get("chamber_organic_pct") is not None else 0.0,
+        int(d["sorter_angle"]) if d.get("sorter_angle") is not None else 90,
+        int(d["auto_lock"]) if d.get("auto_lock") is not None else 1,
+        int(d.get("overweight_alert") or 0),
+    ), commit=True)
+
 @app.get("/api/dashboard")
 def get_dashboard_data():
     device = db.execute_query("SELECT * FROM devices WHERE device_id = 'BIN_01';", fetch_one=True)
@@ -950,12 +1055,12 @@ def get_dashboard_data():
 
     recent_logs = db.execute_query("SELECT * FROM telemetry_logs ORDER BY id DESC LIMIT 25;", fetch_all=True)
 
-    # Lấy lịch sử 15 mẫu đo gần nhất cho thiết bị phục vụ vẽ biểu đồ (Chart.js)
+    # Lấy lịch sử 15 mẫu đo gần nhất cho thiết bị phục vụ vẽ biểu đồ 2 ngăn (Chart.js)
     fleet_history = {}
     active_device_ids = [d["device_id"] for d in (fleet or [])] if fleet else ["BIN_01"]
     for dev_id in active_device_ids:
         d_logs = db.execute_query(
-            "SELECT fill_percent, created_at FROM telemetry_logs WHERE device_id = %s ORDER BY id DESC LIMIT 15;",
+            "SELECT fill_percent, chamber_recyclable_pct, chamber_organic_pct, created_at FROM telemetry_logs WHERE device_id = %s ORDER BY id DESC LIMIT 15;",
             (dev_id,), fetch_all=True
         )
         if d_logs:
@@ -1051,7 +1156,6 @@ def trigger_demo_scenario(req: DemoTriggerRequest, role: str = Depends(get_curre
     """Kích hoạt nhanh các kịch bản kiểm thử (Báo đầy, Báo cháy nhiệt độ cao, Hết pin, Làm sạch)"""
     dev_id = req.device_id or "BIN_01"
     if req.action == "FILL_FULL":
-        demo_locks[dev_id] = time.time() + 90 # Khóa trong 90s để giữ trạng thái demo, tránh bị Wokwi kéo về 7.1% mỗi 5s
         db.execute_query("""
             UPDATE devices SET fill_percent = 95.5, distance_cm = 6.0, bin_status = 'FULL', measure_quality = 'OK', is_online = 1, updated_at = NOW()
             WHERE device_id = %s;
@@ -1079,7 +1183,6 @@ def trigger_demo_scenario(req: DemoTriggerRequest, role: str = Depends(get_curre
         return {"status": "SUCCESS", "message": f"Đã kích hoạt RÁC ĐẦY 95.5% cho {dev_id} & gửi Telegram! (Đang giữ demo)"}
 
     elif req.action == "HIGH_TEMP":
-        demo_locks[dev_id] = time.time() + 90
         db.execute_query("""
             UPDATE devices SET temperature_c = 58.0, updated_at = NOW() WHERE device_id = %s;
         """, (dev_id,), commit=True)
@@ -1091,7 +1194,6 @@ def trigger_demo_scenario(req: DemoTriggerRequest, role: str = Depends(get_curre
         return {"status": "SUCCESS", "message": f"Đã kích hoạt NHIỆT ĐỘ CAO (58°C - Báo cháy) cho {dev_id} & gửi Telegram!"}
 
     elif req.action == "LOW_BATTERY":
-        demo_locks[dev_id] = time.time() + 90
         db.execute_query("""
             UPDATE devices SET battery_pct = 12, updated_at = NOW() WHERE device_id = %s;
         """, (dev_id,), commit=True)
@@ -1103,7 +1205,6 @@ def trigger_demo_scenario(req: DemoTriggerRequest, role: str = Depends(get_curre
         return {"status": "SUCCESS", "message": f"Đã kích hoạt PIN YẾU (12%) cho {dev_id} & gửi Telegram!"}
 
     elif req.action in ["CLEAN_BIN", "RESET", "SYSTEM_RESET"]:
-        demo_locks.pop(dev_id, None) # Mở khóa ngay lập tức, trả lại quyền điều khiển cho Wokwi
         db.execute_query("""
             UPDATE devices SET 
                 fill_percent = 5.0, 
@@ -1138,7 +1239,6 @@ def trigger_demo_scenario(req: DemoTriggerRequest, role: str = Depends(get_curre
         return {"status": "SUCCESS", "message": f"Đã làm sạch thùng {dev_id} (Mức rác 5.0%) & gửi lệnh RESET về bo mạch Wokwi!"}
 
     elif req.action == "NORMAL_TEMP":
-        demo_locks.pop(dev_id, None) # Mở khóa ngay lập tức
         db.execute_query("""
             UPDATE devices SET temperature_c = 29.5, battery_pct = 96, updated_at = NOW() WHERE device_id = %s;
         """, (dev_id,), commit=True)
@@ -1149,7 +1249,6 @@ def trigger_demo_scenario(req: DemoTriggerRequest, role: str = Depends(get_curre
         return {"status": "SUCCESS", "message": f"Đã khôi phục nhiệt độ bình thường (29.5°C) cho {dev_id} & mở khóa Wokwi."}
 
     elif req.action == "HIGH_GAS":
-        demo_locks[dev_id] = time.time() + 90
         db.execute_query("""
             UPDATE devices SET gas_ppm = 850.0, relay_state = 1, deodorizer_fan_on = 1, updated_at = NOW() WHERE device_id = %s;
         """, (dev_id,), commit=True)
@@ -1161,7 +1260,6 @@ def trigger_demo_scenario(req: DemoTriggerRequest, role: str = Depends(get_curre
         return {"status": "SUCCESS", "message": f"Đã kích hoạt MÙI HÔI KHÍ GAS (850 PPM) cho {dev_id} & đóng Relay kích quạt hút!"}
 
     elif req.action == "SIMULATE_OFFLINE":
-        demo_locks[dev_id] = time.time() + 90
         notified_offline_devices.add(dev_id)
         past_time = (datetime.now() - timedelta(seconds=60)).strftime("%Y-%m-%d %H:%M:%S")
         db.execute_query("""
@@ -1171,7 +1269,7 @@ def trigger_demo_scenario(req: DemoTriggerRequest, role: str = Depends(get_curre
             f"⚠️ <b>[GIẢ LẬP: MẤT KẾT NỐI MẠNG - OFFLINE]</b>\n"
             f"━━━━━━━━━━━━━━━━━━━\n"
             f"🗑 <b>Mã thùng:</b> <code>{dev_id}</code>\n"
-            f"📶 <b>Trạng thái:</b> <b>OFFLINE</b> (&gt; 30s không nhận Heartbeat)\n"
+            f"📶 <b>Trạng thái:</b> <b>OFFLINE</b> (&gt; 60s không nhận Heartbeat)\n"
             f"⚡ <b>Hệ thống chuyển sang:</b> Chế độ Tự Hành Ngoại Tuyến (Edge Autonomous Mode).\n"
             f"⏰ <b>Thời gian:</b> {datetime.now().strftime('%H:%M:%S %d/%m/%Y')}\n"
             f"━━━━━━━━━━━━━━━━━━━\n"
@@ -1180,7 +1278,6 @@ def trigger_demo_scenario(req: DemoTriggerRequest, role: str = Depends(get_curre
         return {"status": "SUCCESS", "message": f"Đã kích hoạt GIẢ LẬP MẤT MẠNG cho {dev_id} & gửi Telegram!"}
 
     elif req.action == "RESTORE_ONLINE":
-        demo_locks.pop(dev_id, None)
         notified_offline_devices.discard(dev_id)
         db.execute_query("""
             UPDATE devices SET is_online = 1, last_seen = NOW(), updated_at = NOW() WHERE device_id = %s;
@@ -1197,7 +1294,6 @@ def trigger_demo_scenario(req: DemoTriggerRequest, role: str = Depends(get_curre
         return {"status": "SUCCESS", "message": f"Đã khôi phục ONLINE cho {dev_id} & gửi Telegram!"}
 
     elif req.action == "FIRE_ALARM":
-        demo_locks[dev_id] = time.time() + 90
         db.execute_query("""
             UPDATE devices SET 
                 temperature_c = 68.5, 
@@ -1234,7 +1330,6 @@ def trigger_demo_scenario(req: DemoTriggerRequest, role: str = Depends(get_curre
         return {"status": "SUCCESS", "message": f"Đã kích hoạt BÁO CHÁY PCCC (Cảm biến lửa KY-026 + Khóa nắp + Bơm dập lửa 5V) cho {dev_id}!"}
 
     elif req.action == "FIRE_EXTINGUISH":
-        demo_locks.pop(dev_id, None)
         db.execute_query("""
             UPDATE devices SET 
                 temperature_c = 29.5, 
@@ -1256,9 +1351,8 @@ def trigger_demo_scenario(req: DemoTriggerRequest, role: str = Depends(get_curre
         return {"status": "SUCCESS", "message": f"Đã dập tắt hỏa hoạn & tắt bơm cứu hỏa cho {dev_id}."}
 
     elif req.action == "COMPACT_TRASH":
-        demo_locks[dev_id] = time.time() + 60
         dev = db.execute_query("SELECT fill_percent, distance_cm FROM devices WHERE device_id = %s;", (dev_id,), fetch_one=True)
-        curr_fill = float(dev.get("fill_percent", 78.0)) if dev else 78.0
+        curr_fill = float(dev.get("fill_percent", 0.0)) if dev else 0.0
         new_fill = max(18.0, curr_fill - 35.0)
         new_dist = 30.0 - (new_fill / 100.0) * 25.0
 
@@ -1290,7 +1384,6 @@ def trigger_demo_scenario(req: DemoTriggerRequest, role: str = Depends(get_curre
         return {"status": "SUCCESS", "message": f"Đã kích hoạt máy nén rác (Compactor) ép xẹp rác cho {dev_id}! Dung tích rác giảm về {new_fill:.1f}%."}
 
     elif req.action == "OVERWEIGHT_ALERT":
-        demo_locks[dev_id] = time.time() + 90
         db.execute_query("""
             UPDATE devices SET weight_kg = 8.85, est_weight_kg = 8.85, overweight_alert = 1, updated_at = NOW() WHERE device_id = %s;
         """, (dev_id,), commit=True)
@@ -1339,13 +1432,10 @@ def send_device_command(req: DeviceCommandRequest, role: str = Depends(get_curre
         raise HTTPException(status_code=403, detail="Yêu cầu quyền Quản trị viên (ADMIN) để thực thi lệnh này!")
     publish_mqtt_command(req.command, dev_id)
     if req.command in ["OPEN_LID", "OPEN"]:
-        demo_locks[dev_id] = time.time() + 30 # Giữ nắp mở trong 30s
         db.execute_query("UPDATE devices SET lid_state = 'OPEN', updated_at = NOW() WHERE device_id = %s;", (dev_id,), commit=True)
     elif req.command in ["CLOSE_LID", "CLOSE"]:
-        demo_locks.pop(dev_id, None)
         db.execute_query("UPDATE devices SET lid_state = 'CLOSED', updated_at = NOW() WHERE device_id = %s;", (dev_id,), commit=True)
     elif req.command in ["RESET", "SYSTEM_RESET", "CLEAR"]:
-        demo_locks.pop(dev_id, None)
         db.execute_query("""
             UPDATE devices SET 
                 fill_percent = 5.0, distance_cm = 28.5, bin_status = 'NORMAL', lid_state = 'CLOSED',
@@ -1358,22 +1448,56 @@ def send_device_command(req: DeviceCommandRequest, role: str = Depends(get_curre
     return {"status": "SUCCESS", "command": req.command, "device_id": dev_id}
 
 # --- CÁC ENDPOINT MỚI CHO 3 PHÂN HỆ NÂNG CẤP CHUYÊN SÂU ---
+def _compute_bin_status(fill_pct: float) -> str:
+    if fill_pct >= 85.0:
+        return "FULL"
+    if fill_pct >= 70.0:
+        return "NEAR_FULL"
+    return "NORMAL"
+
 class CompactorRequest(BaseModel):
+    target: str = "RECYCLABLE"  # RECYCLABLE (khuyen dung), ORGANIC (tu choi ep uot), BOTH
     device_id: Optional[str] = "BIN_01"
 
 @app.post("/api/device/compactor")
 def trigger_compactor(req: CompactorRequest, role: str = Depends(get_current_user_role)):
     dev_id = req.device_id or "BIN_01"
-    publish_mqtt_command("COMPACT", dev_id)
-    dev = db.execute_query("SELECT fill_percent FROM devices WHERE device_id = %s;", (dev_id,), fetch_one=True)
-    old_fill = float(dev.get("fill_percent", 75.0)) if dev else 75.0
-    new_fill = max(18.0, old_fill - 30.0)
-    db.execute_query("UPDATE devices SET compactor_state = 1, fill_percent = %s, bin_status = 'NORMAL', updated_at = NOW() WHERE device_id = %s;", (new_fill, dev_id), commit=True)
+    target = (req.target or "RECYCLABLE").upper()
+    if target in {"ORGANIC", "HUUCO"}:
+        return {
+            "status": "REJECTED_WET_WASTE",
+            "message": "Ngăn Hữu Cơ chứa rác thực phẩm ướt dễ rỉ nước, không nên ép nén! Vui lòng dùng tính năng Thay Túi Ngăn Hữu Cơ."
+        }
+
+    publish_mqtt_command("COMPACT:RECYCLABLE", dev_id)
+    dev = db.execute_query("SELECT fill_percent, chamber_recyclable_pct, chamber_organic_pct FROM devices WHERE device_id = %s;", (dev_id,), fetch_one=True)
+    old_rec = float(dev.get("chamber_recyclable_pct", 10.0)) if dev and dev.get("chamber_recyclable_pct") is not None else 10.0
+    old_org = float(dev.get("chamber_organic_pct", 10.0)) if dev and dev.get("chamber_organic_pct") is not None else 10.0
+    new_rec = max(10.0, old_rec - 30.0)
+    new_org = max(10.0, old_org - 20.0) if target == "BOTH" else old_org
+    new_fill = max(new_rec, new_org)
+    new_status = _compute_bin_status(new_fill)
+    db.execute_query("""
+        UPDATE devices SET
+            compactor_state = 1,
+            fill_percent = %s,
+            chamber_recyclable_pct = %s,
+            chamber_organic_pct = %s,
+            bin_status = %s,
+            updated_at = NOW()
+        WHERE device_id = %s;
+    """, (new_fill, new_rec, new_org, new_status, dev_id), commit=True)
+    if new_status != "FULL":
+        db.execute_query("UPDATE alert_events SET status = 'RESOLVED', resolved_at = NOW() WHERE device_id = %s AND status = 'OPEN';", (dev_id,), commit=True)
+    _log_device_telemetry_snapshot(dev_id, seq_num=1098)
     def finish():
         time.sleep(4)
         db.execute_query("UPDATE devices SET compactor_state = 0, updated_at = NOW() WHERE device_id = %s;", (dev_id,), commit=True)
     threading.Thread(target=finish, daemon=True).start()
-    return {"status": "SUCCESS", "message": f"Đã kích hoạt máy nén rác (Compactor)! Dung tích giảm xuống {new_fill:.1f}%"}
+    return {
+        "status": "SUCCESS",
+        "message": f"Đã ép nén rác xốp Ngăn Vô Cơ xuống {new_rec:.1f}% (Ngăn Hữu Cơ giữ nguyên {new_org:.1f}%)."
+    }
 
 class SorterRequest(BaseModel):
     target: str = "RECYCLABLE" # RECYCLABLE or ORGANIC or CENTER
@@ -1396,6 +1520,7 @@ def control_sorter_servo(req: SorterRequest, role: str = Depends(get_current_use
         angle = 90
         cmd = "SORT:CENTER"
         db.execute_query("UPDATE devices SET sorter_angle = 90, updated_at = NOW() WHERE device_id = %s;", (dev_id,), commit=True)
+    _log_device_telemetry_snapshot(dev_id, seq_num=1097)
     publish_mqtt_command(cmd, dev_id)
     return {"status": "SUCCESS", "sorter_angle": angle, "target": req.target}
 
@@ -1497,35 +1622,71 @@ def control_deodorizer(req: DeodorizerRequest, role: str = Depends(get_current_u
     return {"status": "SUCCESS", "fan_state": new_state, "message": "Quạt than hoạt tính: " + ("BẬT" if new_state else "TẮT")}
 
 class SealBagRequest(BaseModel):
+    target: str = "BOTH"  # ORGANIC | RECYCLABLE | BOTH
     device_id: Optional[str] = "BIN_01"
 
 @app.post("/api/device/seal-bag")
 def seal_bag(req: SealBagRequest, role: str = Depends(get_current_user_role)):
     dev_id = req.device_id or "BIN_01"
-    dev = db.execute_query("SELECT bag_count_left FROM devices WHERE device_id = %s;", (dev_id,), fetch_one=True)
-    bags_left = max(0, (dev.get("bag_count_left", 18) if dev else 18) - 1)
+    target = (req.target or "BOTH").upper()
+    dev = db.execute_query("SELECT bag_count_left, chamber_recyclable_pct, chamber_organic_pct FROM devices WHERE device_id = %s;", (dev_id,), fetch_one=True)
+    old_bags = dev.get("bag_count_left", 18) if dev and dev.get("bag_count_left") is not None else 18
+    old_rec = float(dev.get("chamber_recyclable_pct", 10.0)) if dev and dev.get("chamber_recyclable_pct") is not None else 10.0
+    old_org = float(dev.get("chamber_organic_pct", 10.0)) if dev and dev.get("chamber_organic_pct") is not None else 10.0
+
+    if target in {"ORGANIC", "HUUCO"}:
+        new_org, new_rec = 5.0, old_rec
+        bags_used = 1
+        cmd = "SEAL_BAG:ORGANIC"
+        scope_label = "Ngăn HỮU CƠ"
+    elif target in {"RECYCLABLE", "INORGANIC", "TAICHE", "VOCO"}:
+        new_org, new_rec = old_org, 5.0
+        bags_used = 1
+        cmd = "SEAL_BAG:RECYCLABLE"
+        scope_label = "Ngăn VÔ CƠ / TÁI CHẾ"
+    else:
+        new_org, new_rec = 5.0, 5.0
+        bags_used = 2
+        cmd = "SEAL_BAG:BOTH"
+        scope_label = "Cả 2 ngăn (Hữu cơ & Vô cơ)"
+
+    bags_left = max(0, old_bags - bags_used)
+    new_fill = max(new_org, new_rec)
+    new_status = _compute_bin_status(new_fill)
+    new_dist = round(40.0 - (new_fill / 100.0) * 36.0, 1)
+
     db.execute_query("""
         UPDATE devices SET 
             bag_count_left = %s,
             bag_sealing_state = 'SEALED_AND_REPLACED',
-            fill_percent = 5.0,
-            distance_cm = 28.5,
-            bin_status = 'NORMAL',
+            chamber_organic_pct = %s,
+            chamber_recyclable_pct = %s,
+            fill_percent = %s,
+            distance_cm = %s,
+            bin_status = %s,
             updated_at = NOW() 
         WHERE device_id = %s;
-    """, (bags_left, dev_id), commit=True)
-    publish_mqtt_command("SEAL_BAG", dev_id)
+    """, (bags_left, new_org, new_rec, new_fill, new_dist, new_status, dev_id), commit=True)
+    if new_status != "FULL":
+        db.execute_query("UPDATE alert_events SET status = 'RESOLVED', resolved_at = NOW() WHERE device_id = %s AND status = 'OPEN';", (dev_id,), commit=True)
+    _log_device_telemetry_snapshot(dev_id, seq_num=1095)
+    publish_mqtt_command(cmd, dev_id)
 
     telegram_msg = (
-        f"📦 <b>TỰ ĐỘNG NIÊM PHONG & THAY TÚI MỚI!</b>\n"
+        f"📦 <b>THAY TÚI RÁC: {scope_label} ({dev_id})</b>\n"
         f"━━━━━━━━━━━━━━━━━━━\n"
-        f"🗑 <b>Thiết bị:</b> <code>{dev_id}</code>\n"
-        f"🔥 <b>Cơ chế nhiệt:</b> Đã hàn kín miệng túi nhiệt & hút chân không bung cuộn túi mới\n"
-        f"📊 <b>Mức rác sau thay:</b> 5.0% (Lòng thùng sạch sẽ)\n"
-        f"🎯 <b>Số túi còn lại trong cuộn:</b> <b>{bags_left}/20 túi</b>"
+        f"🌱 <b>Ngăn Hữu cơ:</b> {new_org:.1f}% | ♻️ <b>Ngăn Vô cơ:</b> {new_rec:.1f}%\n"
+        f"📊 <b>Trạng thái chung:</b> <b>{new_status}</b>\n"
+        f"🎯 <b>Số túi còn lại:</b> <b>{bags_left}/20 túi</b>"
     )
     threading.Thread(target=send_telegram_alert, args=(telegram_msg,), daemon=True).start()
-    return {"status": "SUCCESS", "bags_left": bags_left, "message": "Đã hàn nhiệt miệng túi & hút chân không bung túi rác mới!"}
+    return {
+        "status": "SUCCESS",
+        "bags_left": bags_left,
+        "chamber_organic_pct": new_org,
+        "chamber_recyclable_pct": new_rec,
+        "message": f"Đã niêm phong & thay túi mới cho {scope_label} (Hữu cơ: {new_org:.1f}%, Vô cơ: {new_rec:.1f}%)."
+    }
 
 class SoftCloseRequest(BaseModel):
     enabled: bool = True
@@ -1537,6 +1698,406 @@ def set_soft_close(req: SoftCloseRequest):
     val = 1 if req.enabled else 0
     db.execute_query("UPDATE devices SET soft_close_enabled = %s, updated_at = NOW() WHERE device_id = %s;", (val, dev_id), commit=True)
     return {"status": "SUCCESS", "soft_close": req.enabled}
+
+class GeminiWasteCategory(str, Enum):
+    PLASTIC = "PLASTIC"
+    PAPER = "PAPER"
+    METAL = "METAL"
+    OTHER = "OTHER"
+
+class GeminiWasteClassificationResult(BaseModel):
+    category: GeminiWasteCategory = Field(description="PLASTIC, PAPER, METAL hoặc OTHER")
+    confidence: float = Field(ge=0.0, le=1.0, description="Độ tin cậy từ 0.0 đến 1.0")
+    item_name: str = Field(min_length=1, max_length=80, description="Tên món rác bằng tiếng Việt ngắn gọn")
+
+class Gemini2BinCategory(str, Enum):
+    ORGANIC = "ORGANIC"
+    INORGANIC = "INORGANIC"
+
+class Gemini2BinResult(BaseModel):
+    category: Gemini2BinCategory = Field(description="ORGANIC (hữu cơ) hoặc INORGANIC (vô cơ)")
+    confidence: float = Field(ge=0.0, le=1.0, description="Độ tin cậy từ 0.0 đến 1.0")
+    item_name: str = Field(min_length=1, max_length=80, description="Tên món rác bằng tiếng Việt ngắn gọn")
+
+GEMINI_SYSTEM_INSTRUCTION = """
+Bạn là hệ thống thị giác máy tính (AI Vision) tích hợp trong thùng rác thông minh.
+Nhiệm vụ: Phân tích ảnh rác và phân loại món rác CHÍNH vào DUY NHẤT 1 trong 4 nhóm:
+- PLASTIC: đồ nhựa các loại như chai nhựa, ly nhựa, ống hút, túi nilon, hộp nhựa.
+- PAPER: giấy, sách vở, tờ rơi, hộp giấy, bìa carton, cốc giấy khô.
+- METAL: lon nhôm (nước ngọt, bia), hộp thiếc, nắp kim loại, giấy bạc.
+- OTHER: rác hữu cơ (thức ăn thừa, trái chuối, vỏ trái cây, rau củ), hộp xốp, thủy tinh, gốm sứ hoặc rác khác.
+Quy tắc bắt buộc:
+- Chỉ trả JSON hợp lệ với category, confidence (0.0-1.0) và item_name.
+- item_name BẮT BUỘC viết hoàn toàn bằng tiếng Việt có dấu tự nhiên, KHÔNG dùng tiếng Anh (ví dụ đúng: "Trái chuối chín", "Vỏ chuối", "Chai nhựa nước suối", "Lon nước ngọt nhôm").
+""".strip()
+
+GEMINI_2BIN_INSTRUCTION = """
+Bạn là hệ thống AI Vision cho thùng rác 2 ngăn (Hữu cơ - Vô cơ).
+Phân loại món rác CHÍNH vào DUY NHẤT 1 trong 2 nhóm:
+- ORGANIC: thức ăn thừa, cơm canh, thịt cá, xương, trái cây (chuối, táo, cam...), vỏ trái cây, rau củ, bã trà/cà phê, lá cây.
+- INORGANIC: chai nhựa, vỏ lon, túi nilon, hộp xốp, giấy, bìa carton, sành sứ và rác không phân hủy sinh học còn lại.
+Quy tắc bắt buộc:
+- Chỉ trả JSON hợp lệ với category ("ORGANIC" | "INORGANIC"), confidence (0.0-1.0) và item_name.
+- item_name BẮT BUỘC viết hoàn toàn bằng tiếng Việt có dấu tự nhiên, KHÔNG viết tiếng Anh (ví dụ: "Trái chuối chín", "Vỏ chuối", "Chai nhựa nước suối", "Lon nước ngọt").
+""".strip()
+
+def _detect_image_mime(data: bytes, declared_mime: Optional[str] = None) -> str:
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if len(data) >= 6 and (data.startswith(b"GIF87a") or data.startswith(b"GIF89a")):
+        return "image/gif"
+    if data.startswith(b"BM"):
+        return "image/bmp"
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        brand = data[8:12].lower()
+        if brand in {b"heic", b"heix", b"hevc", b"hevx", b"mif1"}:
+            return "image/heic"
+        if brand in {b"heif", b"msf1"}:
+            return "image/heif"
+        if brand in {b"avif", b"avis"}:
+            return "image/avif"
+    if declared_mime:
+        cleaned = declared_mime.split(";")[0].strip().lower()
+        if cleaned == "image/jpg":
+            return "image/jpeg"
+        if cleaned in {"image/jpeg", "image/png", "image/webp", "image/heic", "image/heif", "image/gif", "image/bmp"}:
+            return cleaned
+    raise HTTPException(status_code=415, detail="Định dạng ảnh không hợp lệ (hỗ trợ JPEG/PNG/WEBP).")
+
+def _apply_sorter_decision(category: str, dev_id: str = "BIN_01") -> tuple[bool, str]:
+    """Đồng bộ bập bênh Servo D14 + nắp + quạt hút theo kết quả AI, chặn gạt khi cháy hoặc ngăn đích đã đầy."""
+    dev = db.execute_query(
+        "SELECT flame_detected, auto_lock, chamber_recyclable_pct, chamber_organic_pct FROM devices WHERE device_id = %s;",
+        (dev_id,), fetch_one=True
+    )
+    if dev:
+        if int(dev.get("flame_detected") or 0) == 1:
+            return False, "Đang có cảnh báo CHÁY — hệ thống khóa nắp PCCC, không thể mở gạt!"
+        auto_lock = (dev.get("auto_lock") != 0)
+        old_rec = float(dev.get("chamber_recyclable_pct") or 0.0)
+        old_org = float(dev.get("chamber_organic_pct") or 0.0)
+    else:
+        auto_lock, old_rec, old_org = True, 10.0, 10.0
+
+    is_recyclable = category in {"PLASTIC", "PAPER", "METAL", "INORGANIC"}
+    if auto_lock:
+        if is_recyclable and old_rec >= 85.0:
+            db.execute_query("UPDATE devices SET sorter_angle = 90, updated_at = NOW() WHERE device_id = %s;", (dev_id,), commit=True)
+            return False, f"Ngăn Vô Cơ / Tái Chế đã đầy ({old_rec:.1f}% >= 85%)! Hãy ép nén hoặc thay túi trước khi bỏ thêm."
+        if (not is_recyclable) and old_org >= 85.0:
+            db.execute_query("UPDATE devices SET sorter_angle = 90, updated_at = NOW() WHERE device_id = %s;", (dev_id,), commit=True)
+            return False, f"Ngăn Hữu Cơ đã đầy ({old_org:.1f}% >= 85%)! Hãy thay túi Ngăn Hữu Cơ để tránh tràn."
+
+    publish_mqtt_command("OPEN_LID", dev_id)
+    if is_recyclable:
+        new_rec = min(98.0, old_rec + 6.0)
+        new_fill = max(new_rec, old_org)
+        publish_mqtt_command("SORT:RECYCLABLE", dev_id)
+        db.execute_query("""
+            UPDATE devices SET
+                lid_state = 'OPEN',
+                sorter_angle = 45,
+                chamber_recyclable_pct = %s,
+                fill_percent = %s,
+                bin_status = %s,
+                updated_at = NOW()
+            WHERE device_id = %s;
+        """, (new_rec, new_fill, _compute_bin_status(new_fill), dev_id), commit=True)
+    else:
+        new_org = min(98.0, old_org + 6.0)
+        new_fill = max(old_rec, new_org)
+        publish_mqtt_command("SORT:ORGANIC", dev_id)
+        publish_mqtt_command("FAN_ON", dev_id)
+        db.execute_query("""
+            UPDATE devices SET
+                lid_state = 'OPEN',
+                deodorizer_fan_on = 1,
+                sorter_angle = 135,
+                chamber_organic_pct = %s,
+                fill_percent = %s,
+                bin_status = %s,
+                updated_at = NOW()
+            WHERE device_id = %s;
+        """, (new_org, new_fill, _compute_bin_status(new_fill), dev_id), commit=True)
+
+    _log_device_telemetry_snapshot(dev_id, seq_num=1096)
+
+    def _reset_sorter_center():
+        time.sleep(3.2)
+        db.execute_query("UPDATE devices SET sorter_angle = 90, updated_at = NOW() WHERE device_id = %s;", (dev_id,), commit=True)
+    threading.Thread(target=_reset_sorter_center, daemon=True).start()
+    return True, ""
+
+def _parse_gemini_json_payload(raw_text: str, schema_cls):
+    cleaned = (raw_text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.I | re.S).strip()
+    try:
+        data = json.loads(cleaned)
+    except Exception:
+        match = re.search(r"\{.*\}", cleaned, flags=re.S)
+        if not match:
+            raise HTTPException(status_code=502, detail="Gemini trả về dữ liệu JSON không hợp lệ.")
+        try:
+            data = json.loads(match.group(0))
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Không đọc được JSON từ Gemini: {exc}") from exc
+
+    if isinstance(data, dict):
+        if isinstance(data.get("item_name"), str):
+            data["item_name"] = data["item_name"].strip()[:80] or "Vật thể rác"
+        if isinstance(data.get("category"), str):
+            data["category"] = data["category"].strip().upper()
+    try:
+        return schema_cls.model_validate(data)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Dữ liệu Gemini không khớp schema: {exc}") from exc
+
+
+def _build_gemini_rest_schema(mode_2bin: bool) -> dict:
+    cats = ["ORGANIC", "INORGANIC"] if mode_2bin else ["PLASTIC", "PAPER", "METAL", "OTHER"]
+    return {
+        "type": "OBJECT",
+        "properties": {
+            "category": {"type": "STRING", "enum": cats},
+            "confidence": {"type": "NUMBER"},
+            "item_name": {"type": "STRING"},
+        },
+        "required": ["category", "confidence", "item_name"],
+    }
+
+
+_preferred_host_ip: Dict[str, str] = {}
+_host_ip_lock = threading.Lock()
+
+
+def _request_https_with_ip_failover(
+    method: str,
+    host: str,
+    path_and_query: str,
+    headers: Optional[Dict[str, str]] = None,
+    body: Optional[bytes] = None,
+    connect_timeout: float = 2.5,
+    read_timeout: float = 16.0,
+) -> tuple[int, bytes]:
+    """Gọi HTTPS xoay vòng các IP DNS của host (xác thực TLS đầy đủ) để tránh edge IP bị reset WinError 10054."""
+    addr_list = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
+    ips = list(dict.fromkeys(a[4][0] for a in addr_list))
+    with _host_ip_lock:
+        pinned = _preferred_host_ip.get(host)
+    if pinned and pinned in ips:
+        ips = [pinned] + [ip for ip in ips if ip != pinned]
+
+    req_headers = {"Host": host, **(headers or {})}
+    timeout = urllib3.Timeout(connect=connect_timeout, read=read_timeout)
+    last_exc: Optional[Exception] = None
+
+    for ip in ips:
+        pool = urllib3.HTTPSConnectionPool(
+            host=ip,
+            port=443,
+            server_hostname=host,
+            assert_hostname=host,
+            cert_reqs="CERT_REQUIRED",
+            ca_certs=certifi.where(),
+            retries=False,
+        )
+        try:
+            resp = pool.request(method, path_and_query, headers=req_headers, body=body, timeout=timeout)
+            with _host_ip_lock:
+                _preferred_host_ip[host] = ip
+            return int(resp.status), resp.data
+        except Exception as exc:
+            last_exc = exc
+        finally:
+            try:
+                pool.close()
+            except Exception:
+                pass
+
+    raise RuntimeError(f"Mọi IP HTTPS của {host} đều thất bại ({len(ips)} IP): {last_exc}")
+
+
+def _classify_via_rest_sync(image_bytes: bytes, mime_type: str, sys_prompt: str, user_prompt: str, mode_2bin: bool) -> str:
+    payload = {
+        "system_instruction": {"parts": [{"text": sys_prompt}]},
+        "contents": [{
+            "parts": [
+                {
+                    "inline_data": {
+                        "mime_type": mime_type,
+                        "data": base64.b64encode(image_bytes).decode("ascii"),
+                    }
+                },
+                {"text": user_prompt},
+            ]
+        }],
+        "generationConfig": {
+            "temperature": 0.0,
+            "responseMimeType": "application/json",
+            "responseSchema": _build_gemini_rest_schema(mode_2bin),
+            "thinkingConfig": {"thinkingBudget": 0},
+        },
+    }
+    encoded_key = urllib.parse.quote(GEMINI_API_KEY, safe="")
+    path_q = f"/v1beta/models/{GEMINI_MODEL}:generateContent?key={encoded_key}"
+    status_code, raw_bytes = _request_https_with_ip_failover(
+        "POST",
+        "generativelanguage.googleapis.com",
+        path_q,
+        headers={"Content-Type": "application/json"},
+        body=json.dumps(payload).encode("utf-8"),
+        connect_timeout=2.5,
+        read_timeout=18.0,
+    )
+    raw_text = raw_bytes.decode("utf-8", errors="replace")
+    if status_code != 200:
+        err_msg = raw_text[:300]
+        try:
+            err_msg = json.loads(raw_text).get("error", {}).get("message", err_msg)
+        except Exception:
+            pass
+        raise RuntimeError(f"Gemini REST HTTP {status_code}: {err_msg}")
+    body = json.loads(raw_text)
+    candidates = body.get("candidates") or []
+    if not candidates:
+        raise RuntimeError(f"Gemini REST không trả về candidates: {str(body)[:250]}")
+    parts = ((candidates[0].get("content") or {}).get("parts")) or []
+    text_out = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
+    if not text_out:
+        raise RuntimeError("Gemini REST trả về phản hồi rỗng.")
+    return text_out
+
+
+@app.post("/classify")
+async def classify_image_with_gemini(request: Request):
+    """Endpoint nhận ảnh từ ESP32-CAM (hỗ trợ cả 4 nhãn mặc định lẫn X-Bin-Mode: 2bin) hoặc Web UI."""
+    req_start = time.perf_counter()
+    if not HAS_GEMINI_SDK or gemini_client_instance is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Chưa sẵn sàng Gemini Vision: hãy cài 'google-genai' và cấu hình GEMINI_API_KEY trong .env."
+        )
+
+    content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if content_type == "multipart/form-data":
+        form = await request.form()
+        upload = None
+        for key in ("file", "image", "frame"):
+            cand = form.get(key)
+            if cand is not None and hasattr(cand, "read"):
+                upload = cand
+                break
+        if upload is None:
+            for val in form.values():
+                if hasattr(val, "read"):
+                    upload = val
+                    break
+        if upload is None:
+            raise HTTPException(status_code=400, detail="Không tìm thấy file ảnh trong form-data.")
+        try:
+            image_bytes = await upload.read()
+        finally:
+            await upload.close()
+        declared_mime = getattr(upload, "content_type", None)
+        input_mode = "multipart"
+    else:
+        image_bytes = await request.body()
+        declared_mime = content_type or None
+        input_mode = "raw-bytes"
+
+    if not image_bytes:
+        raise HTTPException(status_code=400, detail="Ảnh gửi lên rỗng (0 bytes).")
+    if len(image_bytes) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Ảnh vượt quá dung lượng cho phép.")
+
+    mime_type = _detect_image_mime(image_bytes, declared_mime)
+    mode_2bin = request.headers.get("x-bin-mode", "").strip().lower() == "2bin"
+    schema_cls = Gemini2BinResult if mode_2bin else GeminiWasteClassificationResult
+    sys_prompt = GEMINI_2BIN_INSTRUCTION if mode_2bin else GEMINI_SYSTEM_INSTRUCTION
+    user_prompt = (
+        "Hãy phân loại món rác chính trong ảnh theo JSON Schema. "
+        "Trường item_name BẮT BUỘC viết hoàn toàn bằng tiếng Việt có dấu (ví dụ: 'Trái chuối', 'Chai nhựa nước suối')."
+    )
+
+    g_start = time.perf_counter()
+    result = None
+    last_err = None
+
+    for attempt in range(2):
+        try:
+            response = await gemini_client_instance.aio.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=[
+                    google_genai_types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
+                    user_prompt,
+                ],
+                config=google_genai_types.GenerateContentConfig(
+                    system_instruction=sys_prompt,
+                    response_mime_type="application/json",
+                    response_schema=schema_cls,
+                    temperature=0.0,
+                    thinking_config=google_genai_types.ThinkingConfig(thinking_budget=0),
+                ),
+            )
+            if response.parsed is not None:
+                result = response.parsed
+            elif response.text:
+                result = _parse_gemini_json_payload(response.text, schema_cls)
+            else:
+                raise RuntimeError("Gemini trả về dữ liệu rỗng.")
+            break
+        except google_genai_errors.APIError as exc:
+            last_err = exc
+            code_num = int(getattr(exc, "code", 0) or 0)
+            if code_num in {429, 500, 502, 503, 504} and attempt == 0:
+                await asyncio.sleep(0.5)
+                continue
+            if code_num == 400 and "Unable to process input image" in str(getattr(exc, "message", "")):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Ảnh tải lên không tương thích hoặc bị lỗi định dạng — hãy thử ảnh JPEG/PNG rõ nét hơn."
+                ) from exc
+            if code_num and code_num < 500 and code_num != 429:
+                raise HTTPException(status_code=502, detail=f"Gemini API Error ({exc.code}): {exc.message}") from exc
+            break
+        except Exception as exc:
+            last_err = exc
+            print(f"[GEMINI AI WARN] SDK attempt {attempt+1} loi ket noi, chuyen sang REST fallback: {exc}")
+            break
+
+    # Nếu google-genai aio bị reset kết nối trên Windows (WinError 10054 / ConnectError) hoặc tạm nghẽn -> thử REST fallback
+    if result is None and GEMINI_API_KEY:
+        for rest_try in range(2):
+            try:
+                raw_json = await asyncio.to_thread(
+                    _classify_via_rest_sync, image_bytes, mime_type, sys_prompt, user_prompt, mode_2bin
+                )
+                result = _parse_gemini_json_payload(raw_json, schema_cls)
+                break
+            except Exception as rest_exc:
+                last_err = rest_exc
+                if rest_try == 0:
+                    await asyncio.sleep(0.4)
+                    continue
+
+    if result is None:
+        if isinstance(last_err, google_genai_errors.APIError):
+            raise HTTPException(status_code=502, detail=f"Gemini API Error ({last_err.code}): {last_err.message}")
+        raise HTTPException(status_code=502, detail=f"Lỗi gọi Gemini API: {last_err}")
+
+    gemini_ms = (time.perf_counter() - g_start) * 1000.0
+    sorted_ok, block_reason = _apply_sorter_decision(result.category.value, "BIN_01")
+    total_ms = (time.perf_counter() - req_start) * 1000.0
+    print(f'[GEMINI AI] mode={input_mode} bin_mode={"2bin" if mode_2bin else "4bin"} size={len(image_bytes)/1024:.1f}KB -> category={result.category.value} conf={result.confidence:.2f} item="{result.item_name}" sorted={sorted_ok} | gemini={gemini_ms:.1f}ms total={total_ms:.1f}ms')
+    payload_out = result.model_dump(mode="json")
+    payload_out["sorted"] = bool(sorted_ok)
+    payload_out["block_reason"] = block_reason
+    return JSONResponse(content=payload_out)
 
 class WasteClassifyRequest(BaseModel):
     waste_type: str = "PLASTIC"
@@ -1551,43 +2112,43 @@ def classify_waste(req: WasteClassifyRequest):
         "PLASTIC": {
             "category": "Rác tái chế (Recyclable)",
             "icon": "fa-bottle-water",
-            "badge_color": "bg-emerald-500/20 text-emerald-300 border-emerald-500/30",
-            "action": "AUTO_OPEN_LID",
-            "voice_response": "Phát hiện chai nhựa tái chế. Nắp đang mở, cảm ơn bạn đã phân loại rác!",
-            "guidance": "Chai nhựa sạch có thể tái chế 100%. Nhận ngay +10 điểm Xanh!",
+            "badge_color": "bg-emerald-50 text-emerald-800 border-emerald-200",
+            "action": "SORT_RECYCLABLE",
+            "voice_response": "Phát hiện chai nhựa tái chế. Bập bênh đang gạt vào ngăn Tái chế!",
+            "guidance": "Chai nhựa sạch có thể tái chế 100%. Đã gạt Servo D14 góc 45° (+10đ)!",
             "points": 10
         },
         "PAPER": {
             "category": "Rác tái chế (Recyclable)",
             "icon": "fa-newspaper",
-            "badge_color": "bg-emerald-500/20 text-emerald-300 border-emerald-500/30",
-            "action": "AUTO_OPEN_LID",
-            "voice_response": "Phát hiện giấy hoặc bìa carton tái chế. Cảm ơn bạn!",
-            "guidance": "Gấp gọn giấy trước khi thả vào thùng. Nhận ngay +10 điểm Xanh!",
+            "badge_color": "bg-emerald-50 text-emerald-800 border-emerald-200",
+            "action": "SORT_RECYCLABLE",
+            "voice_response": "Phát hiện giấy hoặc bìa carton tái chế. Đang gạt vào ngăn Tái chế!",
+            "guidance": "Gấp gọn giấy trước khi thả vào thùng. Đã gạt Servo D14 góc 45° (+10đ)!",
             "points": 10
         },
         "METAL": {
             "category": "Kim loại tái chế (Recyclable)",
             "icon": "fa-can-food",
-            "badge_color": "bg-sky-500/20 text-sky-300 border-sky-500/30",
-            "action": "AUTO_OPEN_LID",
-            "voice_response": "Phát hiện lon kim loại tái chế. Nắp đang mở!",
-            "guidance": "Lon nhôm và kim loại sẽ được thu gom tuần hoàn. Nhận ngay +15 điểm Xanh!",
+            "badge_color": "bg-sky-50 text-sky-800 border-sky-200",
+            "action": "SORT_RECYCLABLE",
+            "voice_response": "Phát hiện lon kim loại tái chế. Đang gạt vào ngăn Tái chế!",
+            "guidance": "Lon nhôm và kim loại được thu gom tuần hoàn. Đã gạt Servo D14 góc 45° (+15đ)!",
             "points": 15
         },
         "ORGANIC": {
             "category": "Rác hữu cơ (Organic Food Waste)",
             "icon": "fa-apple-whole",
-            "badge_color": "bg-amber-500/20 text-amber-300 border-amber-500/30",
-            "action": "DEODORIZE_AND_OPEN",
-            "voice_response": "Phát hiện rác thực phẩm hữu cơ. Đã tự động kích hoạt quạt than hoạt tính khử mùi!",
-            "guidance": "Thức ăn thừa dễ sinh mùi: Quạt hút than hoạt tính đã bật để hút sạch không khí. +5 điểm!",
+            "badge_color": "bg-amber-50 text-amber-800 border-amber-200",
+            "action": "DEODORIZE_AND_SORT_ORGANIC",
+            "voice_response": "Phát hiện rác thực phẩm hữu cơ. Đang gạt vào ngăn Hữu cơ và bật quạt khử mùi!",
+            "guidance": "Đã gạt Servo D14 góc 135° sang ngăn Hữu cơ & bật quạt than hoạt tính (+5đ)!",
             "points": 5
         },
         "HAZARDOUS": {
             "category": "Rác nguy hại (Hazardous Waste)",
             "icon": "fa-battery-full",
-            "badge_color": "bg-rose-500/20 text-rose-300 border-rose-500/30",
+            "badge_color": "bg-rose-50 text-rose-800 border-rose-200",
             "action": "WARNING_BEEP",
             "voice_response": "Cảnh báo an toàn! Pin và linh kiện điện tử nguy hại không được bỏ chung vào thùng thông thường!",
             "guidance": "Vui lòng chuyển pin, ắc quy và rác điện tử đến điểm thu gom nguy hại riêng biệt!",
@@ -1596,12 +2157,23 @@ def classify_waste(req: WasteClassifyRequest):
     }
     info = classes_info.get(w_type, classes_info["PLASTIC"])
 
-    if info["action"] in ["AUTO_OPEN_LID", "DEODORIZE_AND_OPEN"]:
-        publish_mqtt_command("OPEN_LID", dev_id)
-        db.execute_query("UPDATE devices SET lid_state = 'OPEN', updated_at = NOW() WHERE device_id = %s;", (dev_id,), commit=True)
-    if info["action"] == "DEODORIZE_AND_OPEN":
-        db.execute_query("UPDATE devices SET deodorizer_fan_on = 1, updated_at = NOW() WHERE device_id = %s;", (dev_id,), commit=True)
-        publish_mqtt_command("FAN_ON", dev_id)
+    allowed, block_reason = True, ""
+    if info["action"] == "SORT_RECYCLABLE":
+        allowed, block_reason = _apply_sorter_decision(w_type if w_type in {"PLASTIC", "PAPER", "METAL"} else "PLASTIC", dev_id)
+    elif info["action"] == "DEODORIZE_AND_SORT_ORGANIC":
+        allowed, block_reason = _apply_sorter_decision("OTHER", dev_id)
+
+    if not allowed:
+        return {
+            "status": "BLOCKED_FULL",
+            "waste_type": w_type,
+            "category": info["category"],
+            "voice_response": block_reason,
+            "guidance": block_reason,
+            "points": 0,
+            "badge_color": "bg-rose-50 text-rose-800 border-rose-200",
+            "icon": "fa-triangle-exclamation"
+        }
 
     return {
         "status": "SUCCESS",
@@ -1625,18 +2197,31 @@ def handle_voice_command(req: VoiceCommandRequest):
     response_text = ""
     action_taken = ""
 
-    if any(k in cmd_text for k in ["mở", "mở nắp", "mở thùng"]):
-        publish_mqtt_command("OPEN_LID", dev_id)
-        db.execute_query("UPDATE devices SET lid_state = 'OPEN', updated_at = NOW() WHERE device_id = %s;", (dev_id,), commit=True)
-        response_text = "Đã nhận lệnh! Nắp thùng rác đang mở ra cho bạn."
-        action_taken = "OPEN_LID"
+    if any(k in cmd_text for k in ["tắt quạt", "ngừng quạt", "tắt khử mùi"]):
+        db.execute_query("UPDATE devices SET deodorizer_fan_on = 0, relay_state = 0, updated_at = NOW() WHERE device_id = %s;", (dev_id,), commit=True)
+        publish_mqtt_command("FAN_OFF", dev_id)
+        response_text = "Đã tắt quạt hút khử mùi."
+        action_taken = "FAN_OFF"
+    elif any(k in cmd_text for k in ["mở", "mở nắp", "mở thùng"]):
+        dev = db.execute_query("SELECT flame_detected, auto_lock, chamber_recyclable_pct, chamber_organic_pct FROM devices WHERE device_id = %s;", (dev_id,), fetch_one=True)
+        if dev and int(dev.get("flame_detected") or 0) == 1:
+            response_text = "Cảnh báo cháy! Đang khóa nắp PCCC khẩn cấp."
+            action_taken = "LOCKED_FIRE"
+        elif dev and dev.get("auto_lock") != 0 and float(dev.get("chamber_recyclable_pct") or 0) >= 85.0 and float(dev.get("chamber_organic_pct") or 0) >= 85.0:
+            response_text = "Cả hai ngăn đều đã đầy trên 85 phần trăm, nắp đang khóa để tránh tràn."
+            action_taken = "LOCKED_FULL"
+        else:
+            publish_mqtt_command("OPEN_LID", dev_id)
+            db.execute_query("UPDATE devices SET lid_state = 'OPEN', updated_at = NOW() WHERE device_id = %s;", (dev_id,), commit=True)
+            response_text = "Đã nhận lệnh! Nắp thùng rác đang mở ra cho bạn."
+            action_taken = "OPEN_LID"
     elif any(k in cmd_text for k in ["đóng", "đóng nắp", "đóng thùng"]):
         publish_mqtt_command("CLOSE_LID", dev_id)
         db.execute_query("UPDATE devices SET lid_state = 'CLOSED', updated_at = NOW() WHERE device_id = %s;", (dev_id,), commit=True)
         response_text = "Đã đóng nắp thùng rác. Cảm ơn bạn!"
         action_taken = "CLOSE_LID"
     elif any(k in cmd_text for k in ["khử mùi", "bật quạt", "quạt"]):
-        db.execute_query("UPDATE devices SET deodorizer_fan_on = 1, updated_at = NOW() WHERE device_id = %s;", (dev_id,), commit=True)
+        db.execute_query("UPDATE devices SET deodorizer_fan_on = 1, relay_state = 1, updated_at = NOW() WHERE device_id = %s;", (dev_id,), commit=True)
         publish_mqtt_command("FAN_ON", dev_id)
         response_text = "Đã bật quạt hút màng lọc than hoạt tính khử mùi."
         action_taken = "FAN_ON"
@@ -1646,19 +2231,25 @@ def handle_voice_command(req: VoiceCommandRequest):
         response_text = "Đã kích hoạt chu trình chiếu tia cực tím UV-C diệt khuẩn 99.9%."
         action_taken = "UVC_ON"
     elif any(k in cmd_text for k in ["thay túi", "hàn túi", "hàn miệng"]):
-        dev = db.execute_query("SELECT bag_count_left FROM devices WHERE device_id = %s;", (dev_id,), fetch_one=True)
-        bags_left = max(0, (dev.get("bag_count_left", 18) if dev else 18) - 1)
-        db.execute_query("UPDATE devices SET bag_count_left = %s, fill_percent = 5.0, distance_cm = 28.5, updated_at = NOW() WHERE device_id = %s;", (bags_left, dev_id), commit=True)
-        response_text = f"Đã hoàn tất hàn nhiệt niêm phong miệng túi và bung cuộn túi mới. Cuộn túi còn {bags_left} túi."
-        action_taken = "SEAL_BAG"
+        bag_target = "ORGANIC" if "hữu cơ" in cmd_text else ("RECYCLABLE" if ("vô cơ" in cmd_text or "tái chế" in cmd_text) else "BOTH")
+        seal_res = seal_bag(SealBagRequest(target=bag_target, device_id=dev_id), role="ADMIN")
+        response_text = seal_res["message"]
+        action_taken = f"SEAL_BAG:{bag_target}"
+    elif any(k in cmd_text for k in ["nén rác", "ép rác", "ép ngăn"]):
+        comp_res = trigger_compactor(CompactorRequest(target="RECYCLABLE", device_id=dev_id), role="ADMIN")
+        response_text = comp_res["message"]
+        action_taken = "COMPACT:RECYCLABLE"
     elif any(k in cmd_text for k in ["kiểm tra", "tình trạng", "mức rác", "mấy phần trăm"]):
-        dev = db.execute_query("SELECT fill_percent, bin_status FROM devices WHERE device_id = %s;", (dev_id,), fetch_one=True)
-        pct = dev.get("fill_percent", 7.1) if dev else 7.1
+        dev = db.execute_query("SELECT chamber_organic_pct, chamber_recyclable_pct, bin_status FROM devices WHERE device_id = %s;", (dev_id,), fetch_one=True)
+        org_pct = float(dev.get("chamber_organic_pct") or 0.0) if dev else 0.0
+        rec_pct = float(dev.get("chamber_recyclable_pct") or 0.0) if dev else 0.0
         status = dev.get("bin_status", "NORMAL") if dev else "NORMAL"
-        response_text = f"Thùng rác hiện đang đạt {pct:.1f}% dung tích. Trạng thái hoạt động: {status}."
+        status_vi_map = {"NORMAL": "bình thường", "NEAR_FULL": "sắp đầy", "FULL": "đã đầy", "FIRE_ALARM": "cảnh báo cháy"}
+        status_vi = status_vi_map.get(str(status).upper(), str(status))
+        response_text = f"Ngăn Hữu Cơ đang đạt {org_pct:.1f}%, Ngăn Vô Cơ đạt {rec_pct:.1f}%. Trạng thái: {status_vi}."
         action_taken = "STATUS"
     else:
-        response_text = f"Tôi đã nghe bạn nói: '{req.text}'. Bạn có thể ra lệnh: Mở nắp, Đóng nắp, Khử mùi, Diệt khuẩn, hoặc Hàn túi."
+        response_text = f"Tôi đã nghe bạn nói: '{req.text}'. Bạn có thể ra lệnh: Mở nắp, Đóng nắp, Bật/tắt quạt, Diệt khuẩn, Nén rác, Thay túi hữu cơ, hoặc Kiểm tra mức rác."
         action_taken = "UNKNOWN"
 
     return {
@@ -1666,6 +2257,78 @@ def handle_voice_command(req: VoiceCommandRequest):
         "action": action_taken,
         "response_text": response_text
     }
+
+
+_tts_audio_cache: Dict[str, bytes] = {}
+_tts_cache_lock = threading.Lock()
+
+
+def _split_tts_chunks(text: str, max_len: int = 160) -> List[str]:
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if not clean:
+        return []
+    chunks: List[str] = []
+    while len(clean) > max_len:
+        cut = max(clean.rfind(sep, 0, max_len + 1) for sep in (". ", ", ", "; ", " "))
+        if cut <= 0:
+            cut = max_len
+        chunks.append(clean[:cut].strip())
+        clean = clean[cut:].strip(" ,;")
+    if clean:
+        chunks.append(clean)
+    return chunks
+
+
+def _fetch_vietnamese_tts_sync(text: str) -> bytes:
+    clean = re.sub(r"\s+", " ", (text or "").strip())[:360]
+    if not clean:
+        return b""
+    with _tts_cache_lock:
+        cached = _tts_audio_cache.get(clean)
+    if cached:
+        return cached
+
+    audio_parts: List[bytes] = []
+    headers = {"User-Agent": "Mozilla/5.0"}
+    for part in _split_tts_chunks(clean, max_len=160):
+        qs = urllib.parse.urlencode({"ie": "UTF-8", "tl": "vi", "client": "tw-ob", "q": part})
+        status_code, data = _request_https_with_ip_failover(
+            "GET",
+            "translate.google.com",
+            f"/translate_tts?{qs}",
+            headers=headers,
+            connect_timeout=2.5,
+            read_timeout=6.0,
+        )
+        if status_code != 200 or not data:
+            raise RuntimeError(f"TTS upstream HTTP {status_code}")
+        audio_parts.append(data)
+
+    audio_bytes = b"".join(audio_parts)
+    if audio_bytes:
+        with _tts_cache_lock:
+            if len(_tts_audio_cache) >= 100:
+                _tts_audio_cache.pop(next(iter(_tts_audio_cache)))
+            _tts_audio_cache[clean] = audio_bytes
+    return audio_bytes
+
+
+@app.get("/api/tts")
+async def synthesize_vietnamese_tts(text: str = ""):
+    clean = re.sub(r"\s+", " ", (text or "").strip())[:360]
+    if not clean:
+        raise HTTPException(status_code=400, detail="Thiếu nội dung text cần đọc.")
+    try:
+        audio_bytes = await asyncio.to_thread(_fetch_vietnamese_tts_sync, clean)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Không thể tạo âm thanh tiếng Việt: {exc}") from exc
+    if not audio_bytes:
+        raise HTTPException(status_code=503, detail="Dịch vụ TTS trả về rỗng.")
+    return Response(
+        content=audio_bytes,
+        media_type="audio/mpeg",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
 
 
 

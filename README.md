@@ -120,8 +120,13 @@ ThungRacThongMinh_iot/
 ├── schema.sql                                 # Lược đồ cơ sở dữ liệu nâng cao
 ├── start_system.bat                           # Script 1-click khởi chạy Backend & Mở Dashboard
 ├── main.py                                    # Backend máy chủ FastAPI + MQTT Broker + HMAC Gateway
-├── index.html                                 # Dashboard Web: 3D Twin + Wokwi Modules + Security Test
+├── index.html                                 # Dashboard Web Tone Trắng: 3D Twin + Wokwi + Gemini AI Upload
 ├── route_data.py                              # Dữ liệu tọa độ bản đồ GIS và lộ trình VRP
+├── esp32_cam_ai/                              # Phân hệ ESP32-CAM AI (Gemini 2.5 Flash + 2 Servo 4 ngăn)
+│   ├── esp32_cam_classifier.ino               # Firmware ESP32-CAM AI-Thinker + HC-SR04 + ESP32Servo
+│   ├── server.py                              # FastAPI server độc lập cho endpoint POST /classify
+│   ├── requirements.txt                       # Thư viện Python cho phân hệ ESP32-CAM AI
+│   └── .env.example                           # Mẫu cấu hình GEMINI_API_KEY
 ├── BaoCao_DoAn_ThungRacThongMinh_Nhom13.docx  # File báo cáo Word chuẩn học thuật HUIT
 ├── screenshots/                               # Bộ ảnh giao diện các chức năng và mạch Wokwi
 │   ├── 01_tab_overview_3d_twin.png
@@ -145,28 +150,34 @@ ThungRacThongMinh_iot/
 - Cài đặt extension **PlatformIO IDE** và **Wokwi Simulator** trên Visual Studio Code.
 
 ### 2. Cấu hình biến môi trường
-Sao chép file `.env.example` thành `.env` và điền cấu hình thực tế:
+Sao chép file `.env.example` thành `.env` và điền cấu hình thực tế (thêm `GEMINI_API_KEY` nếu dùng AI Vision nhận diện ảnh):
 ```bash
 cp .env.example .env
 ```
 
 ### 3. Cài đặt thư viện Python
+*(Dùng `python -m pip` để tương thích tốt trên Windows có bật Application Control)*
 ```bash
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 ```
 
-### 4. Khởi chạy hệ thống Backend & Dashboard
+### 4. Khởi chạy hệ thống Backend & D1
 Chỉ cần nhấp đúp vào file `start_system.bat` hoặc gõ lệnh:
 ```bash
 python main.py
 ```
-- Máy chủ API: `http://localhost:8000`
-- Giao diện Quản trị Web Dashboard: `http://localhost:8000/dashboard`
+- Máy chủ API & ESP32-CAM Gemini Vision (`POST /classify`): `http://0.0.0.0:8000`
+- Giao diện Quản trị Web Dashboard (Tone Trắng): `http://localhost:8000/dashboard`
+- Tài liệu API Swagger UI: `http://localhost:8000/docs`
 
 ### 5. Chạy mô phỏng ESP32 trên Wokwi
 1. Mở file `diagram.json` trong VS Code.
 2. Nhấn phím `F1` $\rightarrow$ Nhập `Wokwi: Start Simulator`.
-3. Firmware `src/main.cpp` sẽ tự động kết nối Wi-Fi Wokwi-GUEST và đồng bộ thời gian thực qua giao thức MQTT với Web Dashboard.
+3. Firmware `src/main.cpp` sẽ tự động kết nối Wi-Fi `Wokwi-GUEST` và đồng bộ thời gian thực qua giao thức MQTT với Web Dashboard.
+
+### 6. Phân hệ ESP32-CAM (AI-Thinker) + Gemini 2.5 Flash
+- Nạp file `esp32_cam_ai/esp32_cam_classifier.ino` lên bo mạch ESP32-CAM AI-Thinker (cập nhật `WIFI_SSID`, `WIFI_PASS` và `SERVER_URL` theo IP LAN máy tính).
+- Hệ thống tự động chụp ảnh khi cảm biến siêu âm (`Trig D12`, `Echo D13`) phát hiện vật `< 15 cm` trong 1 giây, gửi lên Gemini 2.5 Flash phân loại 4 ngăn (`PLASTIC | PAPER | METAL | OTHER`) và gạt 2 tầng Servo (`GPIO 14 & 15`, giữ 3s rồi trả về 90°).
 
 ---
 

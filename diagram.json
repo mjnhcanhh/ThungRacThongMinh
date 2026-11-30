@@ -19,31 +19,38 @@
     },
     {
       "type": "wokwi-hc-sr04",
+      "id": "human_sensor",
+      "top": -280,
+      "left": -10,
+      "attrs": { "distance": "35", "label": "HC-SR04 Cảm biến người (2-25cm)" }
+    },
+    {
+      "type": "wokwi-hc-sr04",
       "id": "front_sensor",
       "top": -240,
       "left": -340,
-      "attrs": { "distance": "35", "label": "HC-SR04 Mở nắp" }
+      "attrs": { "distance": "35", "label": "HC-SR04 Hữu Cơ (40cm)" }
     },
     {
       "type": "wokwi-potentiometer",
       "id": "mq135",
       "top": -80,
       "left": -340,
-      "attrs": { "label": "MQ-135 Gas/Mùi" }
+      "attrs": { "label": "MQ-2 Khói/Gas (D34)" }
     },
     {
       "type": "wokwi-potentiometer",
       "id": "flame_sensor",
       "top": 70,
       "left": -340,
-      "attrs": { "label": "KY-026 Cảm biến lửa", "value": "0" }
+      "attrs": { "label": "Cảm biến Lửa/Nhiệt (D35)", "value": "0" }
     },
     {
       "type": "wokwi-potentiometer",
       "id": "loadcell",
       "top": 210,
       "left": -340,
-      "attrs": { "label": "LoadCell HX711 (Kg)", "value": "0" }
+      "attrs": { "label": "LoadCell HX711 (Kg - D33)", "value": "0" }
     },
     {
       "type": "wokwi-pushbutton",
@@ -57,7 +64,7 @@
       "id": "lid_sensor",
       "top": -240,
       "left": 280,
-      "attrs": { "distance": "28", "label": "HC-SR04 Mức rác" }
+      "attrs": { "distance": "28", "label": "HC-SR04 Vô Cơ (40cm)" }
     },
     {
       "type": "wokwi-led",
@@ -120,14 +127,14 @@
       "id": "servo_sorter",
       "top": 320,
       "left": -80,
-      "attrs": { "label": "Servo Bập bênh 2 ngăn" }
+      "attrs": { "label": "Servo 2 Chia Ngăn (35°/145°)" }
     },
     {
       "type": "wokwi-relay-module",
       "id": "relay",
       "top": 220,
       "left": 280,
-      "attrs": { "label": "Relay 1 Kênh (5V)" }
+      "attrs": { "label": "Relay PCCC (5V)" }
     },
     {
       "type": "wokwi-resistor",
@@ -141,7 +148,7 @@
       "id": "led_relay_load",
       "top": 350,
       "left": 360,
-      "attrs": { "color": "purple", "label": "Tải UV-C / Bơm 5V" }
+      "attrs": { "color": "purple", "label": "Bơm nước PCCC 5V" }
     }
   ],
   "connections": [
@@ -149,6 +156,11 @@
     [ "oled:GND", "esp:GND.1", "black", [ "v0" ] ],
     [ "oled:SDA", "esp:D22", "cyan", [ "v0" ] ],
     [ "oled:SCL", "esp:D23", "magenta", [ "v0" ] ],
+
+    [ "human_sensor:VCC", "esp:VIN", "red", [ "v0" ] ],
+    [ "human_sensor:GND", "esp:GND.1", "black", [ "v0" ] ],
+    [ "human_sensor:TRIG", "esp:D2", "cyan", [ "v0" ] ],
+    [ "human_sensor:ECHO", "esp:VP", "teal", [ "v0" ] ],
 
     [ "front_sensor:VCC", "esp:VIN", "red", [ "v0" ] ],
     [ "front_sensor:GND", "esp:GND.1", "black", [ "v0" ] ],
